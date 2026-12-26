@@ -11,8 +11,8 @@ android {
         applicationId = "ro.cursurioffline.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
     buildTypes {
         release {
@@ -40,6 +40,10 @@ dependencies {
     implementation("com.google.android.material:material:1.13.0")
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
+
+    implementation("org.commonmark:commonmark:0.24.0")
+    implementation("org.commonmark:commonmark-ext-autolink:0.24.0")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.24.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16")

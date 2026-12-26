@@ -2,28 +2,26 @@ package ro.cursurioffline.app
 
 import java.io.File
 import java.io.IOException
-import java.io.InterruptedIOException
-import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class ExpiredException : IOException("Link expirat")
 class EncryptedException : IOException("Flux criptat")
 class LiveException : IOException("Flux live")
 class NoSpaceException(val neededMb: Long) : IOException("Spațiu insuficient")
-class CancelledException : IOException("Anulat")
 
 /** Aduce un flux HLS VOD în [dir] ca playlist local. Segmentele complete se păstrează, deci poate fi reluat. */
 class HlsDownloader(
-    private val headers: Map<String, String>,
-    private val cookies: (String) -> String? = { null },
-    private val cancelled: AtomicBoolean = AtomicBoolean(false),
+    headers: Map<String, String>,
+    cookies: (String) -> String? = { null },
+    cancelled: AtomicBoolean = AtomicBoolean(false),
     private val threads: Int = 4,
-    private val retryDelayMs: Long = 1500,
+    retryDelayMs: Long = 1500,
 ) {
+    private val http = Http(headers, cookies, cancelled, retryDelayMs)
+
     private class Track(val name: String, val media: Hls.Media)
     private class Job(val part: Hls.Part, val file: File)
 
@@ -100,7 +98,7 @@ class HlsDownloader(
         val pool = Executors.newFixedThreadPool(threads)
         try {
             val done = ExecutorCompletionService<Unit>(pool)
-            missing.forEach { j -> done.submit { fetch(j) } }
+            missing.forEach { j -> done.submit { http.toFile(j.part.uri, j.file, j.part.range) } }
             var n = total - missing.size
             onProgress(n * 100 / total)
             repeat(missing.size) {
@@ -113,30 +111,8 @@ class HlsDownloader(
         }
     }
 
-    private fun fetch(job: Job) {
-        val tmp = File(job.file.path + ".part")
-        request(job.part.uri, job.part.range) { c ->
-            tmp.outputStream().use { out ->
-                val buf = ByteArray(64 * 1024)
-                var count = 0L
-                c.inputStream.use { input ->
-                    while (true) {
-                        if (cancelled.get()) throw CancelledException()
-                        val r = input.read(buf)
-                        if (r < 0) break
-                        out.write(buf, 0, r)
-                        count += r
-                    }
-                }
-                val expected = job.part.range?.length ?: c.contentLengthLong
-                if (expected >= 0 && count != expected) throw IOException("Segment incomplet")
-            }
-        }
-        if (!tmp.renameTo(job.file)) throw IOException("Nu pot scrie ${job.file.name}")
-    }
-
     fun playlist(url: String): Hls.Playlist {
-        val (text, finalUrl) = request(url, null) { it.inputStream.bufferedReader().readText() to it.url.toString() }
+        val (text, finalUrl) = http.get(url) { it.inputStream.bufferedReader().readText() to it.url.toString() }
         val p = Hls.parse(text, finalUrl)
         if (p.encrypted) throw EncryptedException()
         return p
@@ -149,38 +125,4 @@ class HlsDownloader(
         if (m.segments.isEmpty()) throw IOException("Playlist gol")
         return m
     }
-
-    private fun <T> request(url: String, range: Hls.Range?, read: (HttpURLConnection) -> T): T {
-        var last: IOException? = null
-        repeat(ATTEMPTS) { attempt ->
-            if (cancelled.get()) throw CancelledException()
-            if (attempt > 0) try { Thread.sleep(retryDelayMs * attempt) } catch (e: InterruptedException) { throw CancelledException() }
-            val c = URL(url).openConnection() as HttpURLConnection
-            try {
-                c.connectTimeout = 15_000
-                c.readTimeout = 30_000
-                headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
-                cookies(url)?.let { c.setRequestProperty("Cookie", it) }
-                range?.let { c.setRequestProperty("Range", "bytes=${it.offset}-${it.offset + it.length - 1}") }
-                val code = c.responseCode
-                when {
-                    code == 401 || code == 403 || code == 410 -> throw ExpiredException()
-                    code == (if (range == null) 200 else 206) -> return read(c)
-                    code == 429 || code >= 500 -> last = IOException("HTTP $code")
-                    else -> throw FatalHttpException(code)
-                }
-            } catch (e: IOException) {
-                if (e is ExpiredException || e is CancelledException || e is FatalHttpException) throw e
-                if (e is InterruptedIOException && Thread.currentThread().isInterrupted) throw CancelledException()
-                last = e
-            } finally {
-                c.disconnect()
-            }
-        }
-        throw last ?: IOException("Eroare de rețea")
-    }
-
-    private companion object { const val ATTEMPTS = 4 }
 }
-
-class FatalHttpException(code: Int) : IOException("HTTP $code")

@@ -18,7 +18,11 @@
             android:accessibilityLiveRegion="polite" android:ellipsize="end" android:maxLines="2" android:text="@string/hint"
             android:textAppearance="@style/TextAppearance.Material3.BodyMedium" />
 
+        <com.google.android.material.button.MaterialButton android:id="@+id/wholeCourse" style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="12dp"
+            android:text="@string/course_short" android:visibility="gone" />
+
         <com.google.android.material.button.MaterialButton android:id="@+id/download" android:layout_width="wrap_content"
-            android:layout_height="wrap_content" android:layout_marginStart="12dp" android:enabled="false" android:text="@string/download" />
+            android:layout_height="wrap_content" android:layout_marginStart="8dp" android:enabled="false" android:text="@string/download" />
     </LinearLayout>
 </LinearLayout>

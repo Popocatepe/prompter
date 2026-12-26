@@ -19,6 +19,9 @@ data class Download(
     val progress: Int = 0,
     val message: String? = null,
     val uri: String? = null,
+    /** Lecție întreagă (text, fișiere, video), vezi [LessonSource]. Null = doar video-ul de la [url]. */
+    val lesson: String? = null,
+    val outputs: List<Output> = emptyList(),
 ) {
     val active get() = state == State.QUEUED || state == State.RUNNING || state == State.MUXING
 }
@@ -46,9 +49,11 @@ object DownloadStore {
     @Synchronized operator fun get(id: String): Download? = items[id]
     @Synchronized fun nextQueued(): Download? = items.values.firstOrNull { it.state == State.QUEUED }
 
+    fun put(d: Download) = putAll(listOf(d))
+
     @Synchronized
-    fun put(d: Download) {
-        items[d.id] = d
+    fun putAll(list: List<Download>) {
+        list.forEach { items[it.id] = it }
         save()
         notifyListeners()
     }
@@ -59,7 +64,7 @@ object DownloadStore {
         val new = change(old)
         if (new == old) return
         items[id] = new
-        if (new.state != old.state || new.url != old.url) save()
+        if (new.state != old.state || new.url != old.url || new.outputs != old.outputs) save()
         notifyListeners()
     }
 
@@ -83,13 +88,16 @@ object DownloadStore {
     private fun toJson(d: Download) = JSONObject()
         .put("id", d.id).put("url", d.url).put("headers", JSONObject(d.headers)).put("name", d.name).put("folder", d.folder)
         .put("state", d.state.name).put("progress", d.progress).put("message", d.message).put("uri", d.uri)
+        .put("lesson", d.lesson).put("outputs", JSONArray(d.outputs.map { JSONObject().put("name", it.name).put("uri", it.uri) }))
 
     private fun fromJson(o: JSONObject): Download {
         val h = o.getJSONObject("headers")
+        val out = o.optJSONArray("outputs") ?: JSONArray()
         return Download(
             o.getString("id"), o.getString("url"), h.keys().asSequence().associateWith { h.getString(it) },
             o.getString("name"), o.getString("folder"), State.valueOf(o.getString("state")), o.getInt("progress"),
             o.optString("message").ifEmpty { null }, o.optString("uri").ifEmpty { null },
+            o.optString("lesson").ifEmpty { null }, (0 until out.length()).map { i -> out.getJSONObject(i).let { Output(it.getString("name"), it.getString("uri")) } },
         )
     }
 }

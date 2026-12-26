@@ -31,6 +31,13 @@ class DownloadsActivity : AppCompatActivity() {
         setContentView(ui.root)
         padForSystemBars(ui.root)
         ui.toolbar.setNavigationOnClickListener { finish() }
+        ui.toolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.stopAll -> DownloadService.cancelAll()
+                R.id.retryAll -> DownloadService.enqueue(this, DownloadStore.all().filter { it.state == State.FAILED || it.state == State.CANCELLED })
+            }
+            true
+        }
         ui.list.adapter = adapter
         ui.list.itemAnimator = null
     }
@@ -39,7 +46,13 @@ class DownloadsActivity : AppCompatActivity() {
     override fun onStop() { DownloadStore.unlisten(refresh); super.onStop() }
 
     private fun open(d: Download) {
-        val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(d.uri), "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (d.outputs.size < 2) return open((d.outputs.firstOrNull()?.uri ?: d.uri)?.let(Uri::parse) ?: return)
+        val labels = d.outputs.map { it.name.removePrefix(d.name).removePrefix(" - ").removePrefix(".") }.toTypedArray()
+        MaterialAlertDialogBuilder(this).setTitle(d.name).setItems(labels) { _, i -> open(Uri.parse(d.outputs[i].uri)) }.show()
+    }
+
+    private fun open(uri: Uri) {
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, contentResolver.getType(uri) ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try { startActivity(view) } catch (e: ActivityNotFoundException) { Toast.makeText(this, R.string.no_player, Toast.LENGTH_LONG).show() }
     }
 
@@ -49,7 +62,7 @@ class DownloadsActivity : AppCompatActivity() {
                 DownloadStore.remove(d.id)
                 DownloadService.workDir(this, d.id).deleteRecursively()
             }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(R.string.cancel, null).show()
     }
 
     private inner class Row(val b: RowDownloadBinding) : RecyclerView.ViewHolder(b.root)

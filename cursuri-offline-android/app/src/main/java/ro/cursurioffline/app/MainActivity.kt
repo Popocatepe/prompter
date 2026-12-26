@@ -3,13 +3,18 @@ package ro.cursurioffline.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.DialogInterface
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
+import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -35,6 +40,7 @@ import androidx.webkit.WebViewFeature
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONTokener
 import ro.cursurioffline.app.databinding.ActivityMainBinding
+import ro.cursurioffline.app.databinding.DialogConnectBinding
 import ro.cursurioffline.app.databinding.DialogSaveBinding
 import java.util.concurrent.Executors
 
@@ -52,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private val prefs by lazy { Prefs(this) }
     private val probe = Executors.newSingleThreadExecutor()
+    private val io = Executors.newSingleThreadExecutor()
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     /** Doar pe firul principal: ce s-a găsit pe pagina curentă. */
@@ -59,6 +66,9 @@ class MainActivity : AppCompatActivity() {
     private var pagePath: String? = null
     private var pageVersion = 0
     private var lastCrash = -30_001L
+    private var pkce: Pkce? = null
+    /** Adresa cursului de la care utilizatorul a pornit conectarea. */
+    private var returnTo: String? = null
 
     /** Doar pe firul [probe]: sub-playlisturi ale unor fluxuri deja listate. */
     private val children = HashSet<String>()
@@ -72,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         setupWeb()
         setupMenu()
         ui.download.setOnClickListener { chooseAndSave() }
+        ui.wholeCourse.setOnClickListener { wholeCourse() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (web.canGoBack()) web.goBack() else moveTaskToBack(true) }
         })
@@ -82,7 +93,7 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); web.saveState(outState) }
     override fun onStart() { super.onStart(); DownloadStore.listen(refresh) }
     override fun onStop() { DownloadStore.unlisten(refresh); CookieManager.getInstance().flush(); super.onStop() }
-    override fun onDestroy() { probe.shutdownNow(); web.destroy(); super.onDestroy() }
+    override fun onDestroy() { probe.shutdownNow(); io.shutdownNow(); web.destroy(); super.onDestroy() }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWeb() {
@@ -124,7 +135,7 @@ class MainActivity : AppCompatActivity() {
             return null
         }
 
-        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = request.url.scheme != "https"
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = finishConnect(request.url) || request.url.scheme != "https"
 
         /** Android a oprit motorul paginii (de obicei memorie puțină). Refacem doar pagina; descărcările continuă. */
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -141,7 +152,9 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) = pageChanged(url)
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            if (finishConnect(Uri.parse(url))) view.stopLoading() else pageChanged(url)
+        }
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) = pageChanged(url)
     }
 
@@ -154,8 +167,14 @@ class MainActivity : AppCompatActivity() {
         pagePath = path
         pageVersion++
         found.clear()
+        ui.wholeCourse.visibility = if (CourseRef.parse(url) != null && !onLesson()) View.VISIBLE else View.GONE
         showStatus()
+        // Lecție fără video (text, PDF): nu apare niciun flux care să pornească salvarea automată.
+        val version = pageVersion
+        if (prefs.auto && onLesson()) web.postDelayed({ if (version == pageVersion && prefs.auto && videos().isEmpty()) savePage(null) }, 6000)
     }
+
+    private fun onLesson() = pagePath?.let { Regex("/lessons?/|lesn_").containsMatchIn(it) } == true
 
     /** Chemat de pe orice fir. */
     private fun inspect(url: String, headers: Map<String, String>) {
@@ -203,7 +222,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showStatus() {
         val v = videos()
-        ui.download.isEnabled = v.isNotEmpty()
+        ui.download.isEnabled = v.isNotEmpty() || onLesson()
+        ui.download.visibility = if (ui.download.isEnabled || ui.wholeCourse.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         val known = v.singleOrNull()?.let { DownloadStore[it.id] }
         ui.status.text = when {
             known != null -> getString(R.string.found_done, known.name)
@@ -211,41 +231,172 @@ class MainActivity : AppCompatActivity() {
             v.size == 1 -> getString(R.string.found, web.title.orEmpty().ifBlank { getString(R.string.default_lesson) })
             found.values.any { it.kind == Kind.DRM } -> getString(R.string.found_drm)
             found.values.any { it.kind == Kind.LIVE } -> getString(R.string.found_live)
-            else -> getString(R.string.hint)
+            else -> getString(if (onLesson()) R.string.hint_lesson else R.string.hint)
         }
     }
 
     private fun chooseAndSave() {
         val v = videos()
-        if (v.size == 1) return askName(v[0])
+        if (v.size < 2) return askName(v.firstOrNull())
         val labels = v.mapIndexed { i, s -> DownloadStore[s.id]?.name ?: "Video ${i + 1}" }.toTypedArray()
         MaterialAlertDialogBuilder(this).setTitle(R.string.pick_video).setItems(labels) { _, i -> askName(v[i]) }.show()
     }
 
-    private fun askName(s: Stream) = lessonTitle { title ->
+    /** [s] null: lecție fără video, se salvează doar pagina. */
+    private fun askName(s: Stream?) = lessonTitle { title ->
         val d = DialogSaveBinding.inflate(layoutInflater)
         val folder = prefs.folder ?: getString(R.string.default_folder)
-        d.name.setText(DownloadStore[s.id]?.name ?: numbered(folder, title))
+        d.name.setText(s?.let { DownloadStore[it.id]?.name } ?: savedPage()?.name ?: numbered(folder, title))
         d.folder.setText(folder)
         MaterialAlertDialogBuilder(this).setTitle(R.string.download).setView(d.root)
             .setPositiveButton(R.string.download) { _, _ -> save(s, d.name.text.toString(), d.folder.text.toString()) }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(R.string.cancel, null).show()
     }
 
     private fun autoSave(s: Stream) = lessonTitle { title ->
         val folder = prefs.folder ?: getString(R.string.default_folder)
-        if (DownloadStore[s.id] == null) save(s, numbered(folder, title), folder)
+        if (DownloadStore[s.id] == null) save(s, savedPage()?.name ?: numbered(folder, title), folder)
     }
 
-    private fun save(s: Stream, name: String, folder: String) {
+    private fun save(s: Stream?, name: String, folder: String) {
         val f = safeName(folder, getString(R.string.default_folder))
+        val n = safeName(name, getString(R.string.default_lesson))
         prefs.folder = f
-        if (DownloadStore[s.id]?.active == true) return
-        DownloadService.enqueue(this, Download(s.id, s.url, s.headers, safeName(name, getString(R.string.default_lesson)), f))
+        if (s != null && DownloadStore[s.id]?.active != true) DownloadService.enqueue(this, Download(s.id, s.url, s.headers, n, f))
+        savePage(n)
         Toast.makeText(this, R.string.queued_toast, Toast.LENGTH_SHORT).show()
     }
 
-    private fun numbered(folder: String, title: String) = "%02d - %s".format(DownloadStore.all().count { it.folder == folder } + 1, title)
+    private fun savedPage() = DownloadStore["page:$pagePath"]
+
+    /** Textul, linkurile și fișierele vizibile în lecția deschisă. */
+    private fun savePage(name: String?) {
+        val id = "page:$pagePath"
+        val old = DownloadStore[id]
+        if (old != null && (old.active || name == null)) return
+        web.evaluateJavascript(PageReader.SCRIPT) { json ->
+            val source = runCatching { LessonSource.parse(JSONTokener(json).nextValue() as String) as LessonSource.Page }.getOrNull()
+            if (source == null || isDestroyed || LessonPage.isEmpty(source.lesson)) return@evaluateJavascript
+            val folder = prefs.folder ?: getString(R.string.default_folder)
+            val n = name ?: numbered(folder, safeName(source.lesson.title, getString(R.string.default_lesson)))
+            DownloadService.enqueue(this, Download(id, "", headers(), n, folder, lesson = source.toJson()))
+        }
+    }
+
+    private fun headers() = mapOf("User-Agent" to userAgent, "Referer" to HOME)
+
+    private fun numbered(folder: String, title: String): String {
+        val last = DownloadStore.all().filter { it.folder == folder }.mapNotNull { it.name.substringBefore(" - ").toIntOrNull() }.maxOrNull() ?: 0
+        return "%02d - %s".format(last + 1, title)
+    }
+
+    private fun wholeCourse() {
+        val url = web.url
+        if (prefs.clientId == null) { returnTo = url; return showConnect() }
+        if (prefs.tokens == null) { returnTo = url; return startConnect() }
+        val ref = CourseRef.parse(url) ?: return toast(R.string.open_course_first)
+        toast(R.string.reading_course)
+        background({
+            val api = WhopApi.of(this)
+            if (ref.courseId != null) listOf(ref.courseId to "") else api.courses(ref.experienceId!!)
+        }) { list ->
+            when (list.size) {
+                0 -> toast(R.string.no_courses)
+                1 -> readCourse(list[0].first)
+                else -> MaterialAlertDialogBuilder(this).setTitle(R.string.pick_course)
+                    .setItems(list.map { it.second }.toTypedArray()) { _, i -> readCourse(list[i].first) }.show()
+            }
+        }
+    }
+
+    private fun readCourse(id: String) = background({ WhopApi.of(this).course(id) }) { c ->
+        val jobs = CoursePlan.build(c, headers())
+        val fresh = jobs.filter { DownloadStore[it.id]?.let { d -> d.active || d.state == State.DONE } != true }
+        if (fresh.isEmpty()) return@background toast(R.string.course_done)
+        val free = Formatter.formatShortFileSize(this, filesDir.usableSpace)
+        val text = StringBuilder(getString(R.string.course_summary, jobs.size, c.chapters.count { it.lessons.isNotEmpty() }, duration(c.durationSeconds), free, CoursePlan.folder(c)))
+        if (fresh.size < jobs.size) text.append(getString(R.string.course_saved_already, jobs.size - fresh.size))
+        if (c.lockedByOrder > 0) text.append(getString(R.string.course_locked, c.lockedByOrder))
+        if (getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered) text.append(getString(R.string.course_metered))
+        text.append(getString(R.string.course_rights))
+        MaterialAlertDialogBuilder(this).setTitle(c.title).setMessage(text)
+            .setPositiveButton(R.string.whole_course) { _, _ ->
+                DownloadService.enqueue(this, fresh)
+                Toast.makeText(this, getString(R.string.course_queued, fresh.size), Toast.LENGTH_SHORT).show()
+                startActivity(Intent(this, DownloadsActivity::class.java))
+            }
+            .setNegativeButton(R.string.cancel, null).show()
+    }
+
+    private fun duration(s: Long) = if (s < 3600) "${(s + 59) / 60} min" else "${s / 3600} h ${s % 3600 / 60} min"
+
+    private fun toast(text: Int) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    private fun <T> background(work: () -> T, done: (T) -> Unit) = io.execute {
+        val r = runCatching(work)
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            r.onSuccess(done).onFailure { e ->
+                when (e) {
+                    is AuthException -> { returnTo = web.url; startConnect() }
+                    is AccessException -> MaterialAlertDialogBuilder(this).setMessage(R.string.course_denied).setPositiveButton(android.R.string.ok, null).show()
+                    else -> Toast.makeText(this, getString(R.string.err_other, e.message ?: e.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showConnect() {
+        val d = DialogConnectBinding.inflate(layoutInflater)
+        d.redirect.text = WhopApi.REDIRECT
+        d.appId.setText(prefs.clientId)
+        d.copy.setOnClickListener {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", WhopApi.REDIRECT))
+            toast(R.string.copied)
+        }
+        val dialog = MaterialAlertDialogBuilder(this).setTitle(R.string.connect_title).setView(d.root)
+            .setPositiveButton(R.string.connect, null)
+            .setNeutralButton(R.string.open_page) { _, _ -> web.loadUrl(DASHBOARD) }
+            .setNegativeButton(R.string.cancel, null).show()
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val id = d.appId.text.toString().trim()
+            if (!id.matches(Regex("app_[A-Za-z0-9]+"))) { d.idLayout.error = getString(R.string.bad_app_id); return@setOnClickListener }
+            if (id != prefs.clientId) prefs.tokens = null
+            prefs.clientId = id
+            dialog.dismiss()
+            startConnect()
+        }
+    }
+
+    private fun startConnect() {
+        val p = Pkce().also { pkce = it }
+        toast(R.string.connecting)
+        web.loadUrl(p.authorizeUrl(prefs.clientId!!))
+    }
+
+    /** Whop revine la adresa locală cu un cod de unică folosință. Întoarce true dacă adresa era aceea. */
+    private fun finishConnect(url: Uri): Boolean {
+        if (!url.toString().startsWith(WhopApi.REDIRECT)) return false
+        val p = pkce ?: return true
+        pkce = null
+        val code = url.getQueryParameter("code")
+        web.loadUrl(returnTo?.takeIf { CourseRef.parse(it) != null } ?: HOME)
+        if (code == null || url.getQueryParameter("state") != p.state) {
+            connectFailed(url.getQueryParameter("error_description") ?: url.getQueryParameter("error") ?: "state")
+            return true
+        }
+        io.execute {
+            val r = runCatching { WhopApi.of(this).exchange(code, p.verifier) }
+            runOnUiThread { if (!isDestroyed) r.onSuccess { toast(R.string.connected) }.onFailure { connectFailed(it.message.orEmpty()) } }
+        }
+        return true
+    }
+
+    private fun connectFailed(why: String) {
+        MaterialAlertDialogBuilder(this).setMessage(getString(R.string.connect_failed, why))
+            .setPositiveButton(R.string.connection) { _, _ -> showConnect() }
+            .setNegativeButton(R.string.cancel, null).show()
+    }
 
     private fun lessonTitle(use: (String) -> Unit) {
         var answered = false
@@ -278,6 +429,8 @@ class MainActivity : AppCompatActivity() {
         ui.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.downloads -> startActivity(Intent(this, DownloadsActivity::class.java))
+                R.id.course -> wholeCourse()
+                R.id.connection -> showConnect()
                 R.id.reload -> web.reload()
                 R.id.home -> web.loadUrl(HOME)
                 R.id.auto -> { prefs.auto = !prefs.auto; item.isChecked = prefs.auto }
@@ -299,14 +452,17 @@ class MainActivity : AppCompatActivity() {
     private fun logout() {
         MaterialAlertDialogBuilder(this).setTitle(R.string.logout).setMessage(R.string.logout_confirm)
             .setPositiveButton(R.string.logout) { _, _ ->
+                val api = WhopApi.of(this)
+                io.execute { runCatching { api.revoke() } }
                 WebStorage.getInstance().deleteAllData()
                 CookieManager.getInstance().removeAllCookies { web.clearHistory(); web.loadUrl(HOME) }
             }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(R.string.cancel, null).show()
     }
 
     private companion object {
         const val HOME = "https://whop.com/"
+        const val DASHBOARD = "https://whop.com/dashboard/developer"
         val ORIGINS = setOf("https://whop.com", "https://*.whop.com")
         const val WATCHER = """
             (() => {
