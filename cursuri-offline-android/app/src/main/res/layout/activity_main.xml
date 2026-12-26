@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+
+    <com.google.android.material.appbar.MaterialToolbar android:id="@+id/toolbar" android:layout_width="match_parent"
+        android:layout_height="?attr/actionBarSize" app:menu="@menu/main" app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
+        app:title="@string/app_name" app:titleTextAppearance="@style/TextAppearance.Material3.TitleMedium" />
+
+    <com.google.android.material.progressindicator.LinearProgressIndicator android:id="@+id/pageProgress"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:max="100" android:visibility="invisible" />
+
+    <FrameLayout android:id="@+id/webHolder" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" />
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical"
+        android:minHeight="64dp" android:orientation="horizontal" android:paddingHorizontal="16dp" android:paddingVertical="8dp">
+
+        <TextView android:id="@+id/status" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+            android:accessibilityLiveRegion="polite" android:ellipsize="end" android:maxLines="2" android:text="@string/hint"
+            android:textAppearance="@style/TextAppearance.Material3.BodyMedium" />
+
+        <com.google.android.material.button.MaterialButton android:id="@+id/download" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:layout_marginStart="12dp" android:enabled="false" android:text="@string/download" />
+    </LinearLayout>
+</LinearLayout>
