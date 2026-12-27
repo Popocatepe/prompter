@@ -53,6 +53,8 @@ impl Shared<'_> {
     }
 }
 
+const LOCKED: &str = "Lecția nu e deschisă pentru contul tău. Când se deschide, pornește din nou descărcarea";
+
 struct Plan { row: usize, item: Item, dir: PathBuf, stem: String, place: String }
 
 pub fn run(site: &Site, courses: &[Course], opt: &Options, cancel: &AtomicBool, events: Sender<Event>) {
@@ -183,8 +185,9 @@ fn attachments(site: &Site, dir: &Path, number: &str, files: &[(String, String)]
 }
 
 fn lesson(s: &Shared, p: &Plan, clips: &Sender<Clip>) -> Result<()> {
+    if p.item.url.is_empty() { bail!("{LOCKED}") }
     let page = s.site.open(&p.item.url, s.cancel)?;
-    let Some(c) = parse_content(&page, p.item.kind) else { bail!("Lecție blocată sau fără acces") };
+    let Some(c) = parse_content(&page, p.item.kind) else { bail!("{LOCKED}") };
     let number = p.stem.split(" - ").next().unwrap_or("00");
     let files = attachments(s.site, &p.dir, number, &c.files, s.cancel, &mut |e| s.problem(p.row, e))?;
     let mut media = vec![];

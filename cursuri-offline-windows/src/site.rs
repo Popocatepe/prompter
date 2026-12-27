@@ -16,6 +16,7 @@ pub struct Course { pub title: String, pub url: String }
 pub enum Kind { Lesson, Quiz, Other }
 
 #[derive(Clone, Debug, PartialEq)]
+/// `url` e gol la lecțiile pe care platforma le ține blocate.
 pub struct Item { pub title: String, pub url: String, pub kind: Kind }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,17 +196,22 @@ fn parse_outline(page: &Page) -> Option<Outline> {
     // (modul, titlul modulului, rezumat, lecție, titlul lecției): interfața Tutor 4, apoi cea veche.
     let layouts = [
         (".tutor-learning-nav-topic", ".tutor-learning-nav-header-title", ".tutor-learning-nav-header-summary", "a.tutor-learning-nav-item[href]", ""),
-        (".tutor-course-topic", ".tutor-course-topic-title", ".tutor-course-topic-summary", ".tutor-course-topic-item a[href]", ".tutor-course-topic-item-title"),
+        (".tutor-course-topic", ".tutor-course-topic-title", ".tutor-course-topic-title .tooltip-txt", ".tutor-course-topic-item a[href]", ".tutor-course-topic-item-title"),
     ];
     for (topic, name, summary, item, item_title) in layouts {
         let modules: Vec<Module> = root.select(&sel(topic)).map(|t| {
             let title = first(t, name).map(|n| n.attr("title").map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| text(n))).unwrap_or_default();
             let items = t.select(&sel(item)).filter_map(|a| {
-                let url: String = absolute(&base, a.attr("href")?)?.into();
+                // Interfața veche pune „#” la lecțiile blocate; fără verificare s-ar salva pagina curentă sub titlul lor.
+                let href = a.attr("href")?.trim();
+                let url: String = if href.starts_with('#') { String::new() } else { absolute(&base, href)?.into() };
                 let title = if item_title.is_empty() { a.attr("title").map(str::to_string) } else { first(a, item_title).map(text) };
                 Some(Item { title: title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| text(a)), kind: kind(&url), url })
             }).collect();
-            Module { title, summary: first(t, summary).map(text).unwrap_or_default(), items }
+            // Interfața veche ține rezumatul în interiorul titlului.
+            let summary = first(t, summary).map(text).unwrap_or_default();
+            let title = title.strip_suffix(summary.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&title).to_string();
+            Module { title, summary, items }
         }).collect();
         if modules.iter().all(|m| m.items.is_empty()) { continue }
         let extra = root.select(&sel("a.tutor-learning-pages-item[href]")).filter_map(|a| {
@@ -385,12 +391,15 @@ mod tests {
 
     #[test]
     fn older_layout_and_locked_lessons() {
-        let o = parse_outline(&page(r#"<div class="tutor-course-topic"><div class="tutor-course-topic-title">Modul</div><div class="tutor-course-topic-item"><a href="/courses/a/lesson/x/"><span class="tutor-course-topic-item-title">Lecția X</span><span>3:10</span></a></div>
+        let o = parse_outline(&page(r#"<div class="tutor-course-topic"><div class="tutor-course-topic-title">Modul <div><span class="tooltip-txt">Pe scurt</span></div></div><div class="tutor-course-topic-summary">0/2</div><div class="tutor-course-topic-item"><a href="/courses/a/lesson/x/"><span class="tutor-course-topic-item-title">Lecția X</span><span>3:10</span></a></div>
             <div class="tutor-course-topic-item"><a href="/courses/a/quizzes/q/"><span class="tutor-course-topic-item-title">Test</span></a></div></div>"#)).unwrap();
-        assert_eq!(o.modules[0].title, "Modul");
+        assert_eq!((o.modules[0].title.as_str(), o.modules[0].summary.as_str()), ("Modul", "Pe scurt"));
         assert_eq!(o.modules[0].items.iter().map(|i| (i.title.as_str(), i.kind)).collect::<Vec<_>>(), vec![("Lecția X", Kind::Lesson), ("Test", Kind::Quiz)]);
         assert!(parse_content(&page("<div class='tutor-learning-area-content'><p>Lecția se deschide pe 3 martie</p></div>"), Kind::Lesson).is_none());
         assert!(parse_content(&page("<p>Înscrie-te</p>"), Kind::Lesson).is_none());
+        let o = parse_outline(&page(r##"<div class="tutor-course-topic"><div class="tutor-course-topic-item"><a href="/courses/a/lesson/x/"><span class="tutor-course-topic-item-title">X</span></a></div>
+            <div class="tutor-course-topic-item"><a href="#"><span class="tutor-course-topic-item-title">Blocată</span></a></div></div>"##)).unwrap();
+        assert_eq!(o.modules[0].items[1], Item { title: "Blocată".into(), url: String::new(), kind: Kind::Lesson });
     }
 
     #[test]

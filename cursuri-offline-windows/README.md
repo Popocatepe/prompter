@@ -20,6 +20,7 @@ Cursuri offline/
       01 - Fișier - Fișa de lucru.pdf          fișierele lecției
 ```
 
+- Ia și lecțiile neparcurse, fără să le bifeze. Cele încă blocate apar în `00 - Probleme.txt` și se adaugă la o rulare de după deschidere.
 - Descarcă trei video-uri în paralel și transcrie pe măsură ce vin.
 - Dacă îl oprești sau pică netul, la următoarea pornire continuă de unde a rămas.
 - Ce nu s-a putut salva apare în fereastră și în `00 - Probleme.txt`.
