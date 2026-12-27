@@ -20,6 +20,18 @@ pub fn clean(name: &str, max: usize) -> String {
     if out.is_empty() { "Fără titlu".into() } else if reserved { format!("{out}_") } else { out }
 }
 
+/// Aceleași nume ca în aplicația Android, ca un folder copiat de pe tabletă să fie recunoscut. `max` e în octeți.
+pub fn whop(raw: &str, fallback: &str, max: usize) -> String {
+    let ends = |c: char| c == ' ' || c == '.';
+    let swapped: String = raw.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { ' ' } else { c }).collect();
+    let joined = swapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = joined.trim_matches(ends);
+    let mut n = s.len().min(max);
+    while !s.is_char_boundary(n) { n -= 1 }
+    let s = s[..n].trim_matches(ends);
+    if s.is_empty() { fallback.into() } else { s.into() }
+}
+
 /// `01 - Titlu`, cu destule cifre cât să se sorteze corect.
 pub fn numbered(index: usize, count: usize, title: &str, max: usize) -> String {
     let width = count.to_string().len().max(2);
@@ -58,6 +70,14 @@ mod tests {
         assert_eq!(clean(&"ș".repeat(80), 60).chars().count(), 60);
         assert_eq!(numbered(3, 9, "A", 50), "03 - A");
         assert_eq!(numbered(3, 120, "A", 50), "003 - A");
+    }
+
+    #[test]
+    fn names_from_android() {
+        assert_eq!(whop(" a/b:c?. ", "x", 100), "a b c");
+        assert_eq!(whop("Lecția\n1", "x", 100), "Lecția 1");
+        assert_eq!(whop("///", "x", 100), "x");
+        assert!(whop(&"ș".repeat(300), "x", 99).len() <= 99);
     }
 
     #[test]

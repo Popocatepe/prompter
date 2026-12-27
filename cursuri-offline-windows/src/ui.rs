@@ -1,11 +1,12 @@
-//! Fereastra: login, alegerea cursurilor și mersul descărcării.
-use crate::job::{self, Event, Options, State};
+//! Fereastra: conectarea la platformă sau la Whop, alegerea cursurilor și mersul descărcării.
+use crate::job::{self, Event, Options, Source, State};
 use crate::site::{Course, Site, start_url};
 use crate::tools::{self, Quality};
+use crate::whop::{self, Whop};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, TextEdit, Vec2, vec2};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -16,16 +17,16 @@ const ADDRESS: &str = match option_env!("CURSURI_ADRESA") { Some(a) => a, None =
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-struct Saved { address: String, user: String, folder: PathBuf, quality: Quality, language: String }
+struct Saved { address: String, user: String, folder: PathBuf, quality: Quality, language: String, whop: bool, whop_id: String, whop_link: String, whop_course: String }
 
 impl Default for Saved {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
-        Saved { address: ADDRESS.into(), user: String::new(), folder: home.join("Cursuri offline"), quality: Quality::Best, language: "ro".into() }
+        Saved { address: ADDRESS.into(), user: String::new(), folder: home.join("Cursuri offline"), quality: Quality::Best, language: "ro".into(), whop: false, whop_id: String::new(), whop_link: String::new(), whop_course: String::new() }
     }
 }
 
-type Login = Result<(Site, Vec<Course>), String>;
+type Login = Result<(Arc<dyn Source>, Vec<Course>), String>;
 
 enum Screen { Login, Courses, Work }
 
@@ -37,7 +38,11 @@ struct App {
     screen: Screen,
     login: Option<Receiver<Login>>,
     error: Option<String>,
-    site: Option<Arc<Site>>,
+    source: Option<Arc<dyn Source>>,
+    connected: bool,
+    /// Lecțiile sunt deschise de om în browser, nu citite din cuprins.
+    watching: bool,
+    chapter: Arc<Mutex<String>>,
     courses: Vec<(Course, bool)>,
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
@@ -121,7 +126,7 @@ impl App {
         style(ctx);
         let mut saved: Saved = std::fs::read(tools::home().join("setari.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if saved.address.is_empty() { saved.address = ADDRESS.into() }
-        App { saved, pass: String::new(), screen: Screen::Login, login: None, error: None, site: None, courses: vec![], events: None, cancel: Arc::default(), status: Default::default(), engine: String::new(), lines: vec![], finished: None, only_problems: false }
+        App { saved, pass: String::new(), screen: Screen::Login, login: None, error: None, source: None, connected: whop::connected(), watching: false, chapter: Arc::default(), courses: vec![], events: None, cancel: Arc::default(), status: Default::default(), engine: String::new(), lines: vec![], finished: None, only_problems: false }
     }
 
     fn store(&self) {
@@ -129,28 +134,53 @@ impl App {
         let _ = std::fs::write(tools::home().join("setari.json"), serde_json::to_vec_pretty(&self.saved).unwrap_or_default());
     }
 
+    fn connect(&mut self, ctx: &egui::Context, work: impl FnOnce(&AtomicBool) -> anyhow::Result<(Arc<dyn Source>, Vec<Course>)> + Send + 'static) {
+        self.error = None;
+        self.store();
+        self.cancel = Arc::default();
+        let (tx, rx) = channel();
+        let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
+        std::thread::spawn(move || { let _ = tx.send(work(&cancel).map_err(|e| format!("{e:#}"))); ctx.request_repaint(); });
+        self.login = Some(rx);
+    }
+
+    fn open_whop(&mut self, ctx: &egui::Context) {
+        let (id, link) = (self.saved.whop_id.trim().to_string(), self.saved.whop_link.clone());
+        if whop::reference(&link).is_none() { self.error = Some("Linkul nu e al unui curs Whop. Deschide cursul în browser și copiază adresa de sus".into()); return }
+        self.connect(ctx, move |cancel| {
+            let w = Whop::new(&id);
+            if !whop::connected() { w.connect(cancel, &crate::system::open)? }
+            let courses = w.courses(&link, cancel)?;
+            Ok((Arc::new(w), courses))
+        });
+    }
+
     fn sign_in(&mut self, ctx: &egui::Context) {
         self.error = None;
         let start = match start_url(&self.saved.address) { Ok(u) => u, Err(e) => { self.error = Some(e.to_string()); return } };
-        self.store();
-        let (tx, rx) = channel();
-        let (user, pass, ctx) = (self.saved.user.clone(), self.pass.clone(), ctx.clone());
-        std::thread::spawn(move || { let _ = tx.send(Site::login(start, &user, &pass, &AtomicBool::new(false)).map_err(|e| format!("{e:#}"))); ctx.request_repaint(); });
-        self.login = Some(rx);
+        let (user, pass) = (self.saved.user.clone(), self.pass.clone());
+        self.connect(ctx, move |cancel| Site::login(start, &user, &pass, cancel).map(|(s, c)| (Arc::new(s) as Arc<dyn Source>, c)));
     }
 
     fn begin(&mut self) {
         self.store();
-        let Some(site) = self.site.clone() else { return };
         let chosen: Vec<Course> = self.courses.iter().filter(|c| c.1).map(|c| c.0.clone()).collect();
         let opt = Options { folder: self.saved.folder.clone(), quality: self.saved.quality, language: self.saved.language.clone() };
         self.cancel = Arc::default();
         let (tx, rx) = channel();
         let cancel = self.cancel.clone();
-        std::thread::spawn(move || job::run(&site, &chosen, &opt, &cancel, tx));
+        if self.watching {
+            self.chapter.lock().unwrap().clear();
+            let (course, chapter) = (self.saved.whop_course.clone(), self.chapter.clone());
+            std::thread::spawn(move || job::watch(&course, &chapter, &opt, &cancel, tx));
+        } else {
+            let Some(source) = self.source.clone() else { return };
+            std::thread::spawn(move || job::run(&*source, &chosen, &opt, &cancel, tx));
+        }
         self.events = Some(rx);
         self.lines.clear();
         self.finished = None;
+        self.engine.clear();
         self.only_problems = false;
         self.status = ("Pornesc".into(), 0.0);
         self.screen = Screen::Work;
@@ -159,9 +189,10 @@ impl App {
     fn receive(&mut self) {
         if let Some(r) = self.login.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.login = None;
+            self.connected = whop::connected();
             match r {
-                Ok((site, courses)) => { self.pass.clear(); self.site = Some(Arc::new(site)); self.courses = courses.into_iter().map(|c| (c, true)).collect(); self.screen = Screen::Courses }
-                Err(e) => self.error = Some(e),
+                Ok((source, courses)) => { self.pass.clear(); self.watching = false; self.source = Some(source); self.courses = courses.into_iter().map(|c| (c, true)).collect(); self.screen = Screen::Courses }
+                Err(e) => if !self.cancel.load(Ordering::Relaxed) { self.error = Some(e) },
             }
         }
         while let Some(e) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -176,6 +207,11 @@ impl App {
     }
 
     fn login_screen(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.login.is_none(), |ui| ui.horizontal(|ui| for (whop, name) in [(false, "Platformă de cursuri"), (true, "Whop")] {
+            if ui.selectable_label(self.saved.whop == whop, RichText::new(name).size(16.0)).clicked() { self.saved.whop = whop; self.error = None }
+        }));
+        ui.add_space(8.0);
+        if self.saved.whop { return self.whop_screen(ui) }
         ui.label(bold("Intră în contul tău", 26.0));
         ui.label(RichText::new("Folosește același utilizator și aceeași parolă ca pe platformă.").color(theme(ui).soft));
         ui.add_space(8.0);
@@ -195,14 +231,60 @@ impl App {
         });
     }
 
-    fn course_screen(&mut self, ui: &mut egui::Ui) {
-        ui.label(bold("Ce descarc?", 26.0));
-        ui.label(RichText::new("Totul e bifat: iau toate modulele, cu text, fișiere, video, sunet și transcriere.").color(theme(ui).soft));
-        ui.add_space(8.0);
+    fn whop_screen(&mut self, ui: &mut egui::Ui) {
+        let t = theme(ui);
+        ui.label(bold("Cursul tău de pe Whop", 26.0));
         card(ui, |ui| {
+            ui.label(bold("Tot cursul dintr-o dată", 18.0));
+            field(ui, "Linkul cursului (deschide cursul pe whop.com și copiază adresa de sus)", &mut self.saved.whop_link, false);
+            if !self.connected {
+                field(ui, "ID-ul aplicației tale Whop (app_…), același ca pe Android", &mut self.saved.whop_id, false);
+                egui::CollapsingHeader::new("De unde iau ID-ul (o singură dată)").show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| { ui.label("1. Creează o aplicație, cu orice nume, în panoul Whop:"); if ui.link("deschide panoul").clicked() { crate::system::open(whop::DEVELOPER) } });
+                    ui.horizontal_wrapped(|ui| { ui.label(format!("2. La OAuth adaugă adresa {}", whop::REDIRECT)); if ui.link("copiază").clicked() { ui.ctx().copy_text(whop::REDIRECT.into()) } });
+                    ui.label("3. Tot la OAuth, la „View available scopes”, alege courses:read.");
+                    ui.label("4. Copiază ID-ul care începe cu app_. Codul secret nu e necesar, nu îl da nimănui.");
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ready = self.login.is_none() && !self.saved.whop_link.trim().is_empty() && (self.connected || whop::valid_client(self.saved.whop_id.trim()));
+                if primary(ui, ready, if self.connected { "Arată cursul" } else { "Conectează-te" }) { let ctx = ui.ctx().clone(); self.open_whop(&ctx) }
+                if self.login.is_some() {
+                    ui.spinner();
+                    ui.label(if self.connected { "Citesc cursul" } else { "Confirmă în pagina deschisă în browser" });
+                    if ui.button("Renunță").clicked() { self.cancel.store(true, Ordering::Relaxed) }
+                } else if self.connected && ui.button("Deconectare").clicked() {
+                    let id = self.saved.whop_id.trim().to_string();
+                    self.connected = false;
+                    self.connect(&ui.ctx().clone(), move |cancel| { Whop::new(&id).disconnect(); cancel.store(true, Ordering::Relaxed); anyhow::bail!("Deconectat") });
+                }
+            });
+            if let Some(e) = &self.error { ui.label(RichText::new(e).color(t.bad)); }
+        });
+        card(ui, |ui| {
+            ui.label(bold("Lecție cu lecție", 18.0));
+            ui.label("Nu cere nicio configurare. Se deschide Edge sau Chrome, te conectezi la Whop și deschizi lecțiile pe rând. Aplicația salvează fiecare lecție deschisă.");
+            field(ui, "Numele cursului", &mut self.saved.whop_course, false);
+            ui.add_space(4.0);
+            if ui.add_enabled(self.login.is_none() && !self.saved.whop_course.trim().is_empty(), egui::Button::new("Continuă")).clicked() { self.error = None; self.watching = true; self.screen = Screen::Courses }
+        });
+        ui.label(RichText::new("Regulile Whop limitează copierea cursurilor. Cere acordul creatorului și păstrează fișierele doar pentru tine.").small().color(t.soft));
+    }
+
+    fn course_screen(&mut self, ui: &mut egui::Ui) {
+        if ui.link("Înapoi").clicked() {
+            if let Some(s) = self.source.take() { std::thread::spawn(move || s.leave()); }
+            self.screen = Screen::Login;
+            return;
+        }
+        ui.label(bold(if self.watching { "Cum salvez?" } else { "Ce descarc?" }, 26.0));
+        ui.label(RichText::new(if self.watching { "Fiecare lecție deschisă în browser: text, fișiere, video, sunet și transcriere." } else { "Totul e bifat: iau toate modulele, cu text, fișiere, video, sunet și transcriere." }).color(theme(ui).soft));
+        ui.add_space(8.0);
+        if !self.watching { card(ui, |ui| {
             let many = self.courses.len() > 6;
             egui::ScrollArea::vertical().max_height(if many { 230.0 } else { f32::INFINITY }).auto_shrink([false, true]).show(ui, |ui| for (c, on) in &mut self.courses { ui.checkbox(on, &c.title); });
-        });
+        }) }
         card(ui, |ui| {
             ui.label(RichText::new("Folder").color(theme(ui).soft));
             ui.horizontal(|ui| {
@@ -221,7 +303,8 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let n = self.courses.iter().filter(|c| c.1).count();
-            if primary(ui, n > 0, if n == self.courses.len() { "Descarcă tot" } else { "Descarcă ce e bifat" }) { self.begin() }
+            if self.watching { if primary(ui, true, "Deschide browserul") { self.begin() } }
+            else if primary(ui, n > 0, if n == self.courses.len() { "Descarcă tot" } else { "Descarcă ce e bifat" }) { self.begin() }
             ui.label(RichText::new("Prima pornire descarcă și uneltele de transcriere.").small().color(theme(ui).soft));
         });
     }
@@ -237,6 +320,7 @@ impl App {
             Some((0, ..)) => "Gata".into(),
             Some(_) => "Gata, cu câteva probleme".into(),
             None if self.cancel.load(Ordering::Relaxed) => "Opresc".into(),
+            None if self.watching => "Salvez lecțiile pe care le deschizi".into(),
             None => "Descarc cursurile".into(),
         };
         ui.label(bold(title, 26.0));
@@ -251,13 +335,17 @@ impl App {
             ui.label(&self.status.0);
             if self.status.1 > 0.0 { bar(ui, self.status.1) }
         }
+        if self.watching && self.finished.is_none() {
+            let mut chapter = self.chapter.lock().unwrap();
+            field(ui, "Capitolul lecțiilor pe care le deschizi acum (opțional, devine subfolder)", &mut chapter, false);
+        }
         if !self.engine.is_empty() { ui.label(RichText::new(format!("Transcrierea rulează pe {}", self.engine)).small().color(t.soft)); }
         ui.horizontal(|ui| {
             if self.finished.is_none() {
                 if ui.add_enabled(!self.cancel.load(Ordering::Relaxed), egui::Button::new("Oprește")).clicked() { self.cancel.store(true, Ordering::Relaxed) }
             } else {
                 if primary(ui, true, "Deschide folderul") { let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&self.saved.folder).spawn(); }
-                if ui.button("Înapoi la cursuri").clicked() { self.screen = Screen::Courses }
+                if ui.button("Înapoi").clicked() { self.screen = Screen::Courses }
             }
             if self.finished.is_none() && ui.button("Deschide folderul").clicked() { let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&self.saved.folder).spawn(); }
             if bad > 0 { ui.checkbox(&mut self.only_problems, "Arată doar problemele"); }
@@ -308,7 +396,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme(ui).back).inner_margin(Margin::symmetric(28, 24))).show(ui, |ui| {
             let wide = ui.available_width().min(860.0);
             ui.set_max_width(wide);
-            match self.screen { Screen::Login => self.login_screen(ui), Screen::Courses => self.course_screen(ui), Screen::Work => self.work_screen(ui) }
+            // Lista de lecții are derularea ei; celelalte ecrane se derulează doar în ferestre mici.
+            if let Screen::Work = self.screen { return self.work_screen(ui) }
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| if let Screen::Login = self.screen { self.login_screen(ui) } else { self.course_screen(ui) });
         });
         if self.login.is_some() || self.events.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(200)) }
     }
@@ -316,9 +406,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.store();
-        if let Some(s) = self.site.take() {
+        if let Some(s) = self.source.take() {
             let (tx, rx) = channel();
-            std::thread::spawn(move || { s.logout(); let _ = tx.send(()); });
+            std::thread::spawn(move || { s.leave(); let _ = tx.send(()); });
             let _ = rx.recv_timeout(Duration::from_secs(4));
         }
     }

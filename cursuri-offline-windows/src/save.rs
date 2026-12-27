@@ -59,8 +59,8 @@ pub fn lesson(net: &Net, path: &Path, l: &Lesson, c: &Content, media: &[(String,
     };
     list(&mut h, "Fișiere", files.iter().map(|(n, f)| (n.clone(), local(f))).collect());
     let mut links: Vec<_> = c.links.iter().map(|(n, u)| (if n.is_empty() { u.clone() } else { format!("{n} ({u})") }, u.clone())).collect();
-    links.extend(media.iter().map(|m| ("Video original".to_string(), m.2.clone())));
-    links.push(("Lecția pe platformă".into(), l.url.into()));
+    links.extend(media.iter().filter(|m| !m.2.is_empty()).map(|m| ("Video original".to_string(), m.2.clone())));
+    if !l.url.is_empty() { links.push(("Lecția pe platformă".into(), l.url.into())) }
     list(&mut h, "Linkuri", links);
     h.push_str("</html>");
     write(path, &h)

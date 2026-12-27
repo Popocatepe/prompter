@@ -1,5 +1,6 @@
 //! Citește o platformă Tutor LMS (WordPress) din contul elevului. Doar deschide pagini:
 //! nu pornește teste, nu bifează lecții și nu ocolește lecțiile blocate.
+use crate::job::{Names, Source};
 use crate::names;
 use crate::net::{Net, Page};
 use anyhow::{Result, anyhow, bail};
@@ -26,9 +27,11 @@ pub struct Module { pub title: String, pub summary: String, pub items: Vec<Item>
 pub struct Outline { pub modules: Vec<Module>, pub extra: Vec<(String, String)> }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Media { Direct(String), Player(String) }
+/// `Stream`: flux HLS și pagina care îl cere.
+pub enum Media { Direct(String), Player(String), Stream(String, String) }
 impl Media {
-    pub fn url(&self) -> &str { match self { Media::Direct(u) | Media::Player(u) => u } }
+    pub fn url(&self) -> &str { match self { Media::Direct(u) | Media::Player(u) | Media::Stream(u, _) => u } }
+    pub fn extension(&self) -> String { match self { Media::Direct(u) => names::from_url(u).1, _ => "mp4".into() } }
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +40,10 @@ pub struct Content {
     pub media: Vec<Media>,
     pub files: Vec<(String, String)>,
     pub links: Vec<(String, String)>,
+    /// Adresa lecției, dacă platforma are una.
+    pub page: String,
+    /// Ce a promis platforma, dar nu a dat.
+    pub missing: Vec<String>,
 }
 
 pub struct Site {
@@ -150,7 +157,19 @@ impl Site {
         Ok(all)
     }
 
-    pub fn outline(&self, course: &Course, cancel: &AtomicBool) -> Result<Outline> {
+}
+
+impl Source for Site {
+    fn net(&self) -> &Net { &self.net }
+    fn names(&self) -> Names { Names::Tutor }
+    fn leave(&self) { self.logout() }
+
+    fn lesson(&self, item: &Item, cancel: &AtomicBool) -> Result<Option<Content>> {
+        let page = self.open(&item.url, cancel)?;
+        Ok(parse_content(&page, item.kind).map(|c| Content { page: page.url, ..c }))
+    }
+
+    fn outline(&self, course: &Course, cancel: &AtomicBool) -> Result<Outline> {
         let page = self.open(&course.url, cancel)?;
         if let Some(o) = parse_outline(&page) { return Ok(o) }
         // Pagina de prezentare a cursului: lista completă apare abia într-o lecție.

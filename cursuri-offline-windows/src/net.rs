@@ -45,6 +45,8 @@ impl Net {
             .user_agent(UA)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(90)))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(20)
             .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build();
         Net { agent: config.into() }
@@ -74,6 +76,91 @@ impl Net {
             wait *= 2;
         }
         unreachable!()
+    }
+
+    /// Cerere pentru API și playlisturi: întoarce (cod, adresa finală, text) și reîncearcă erorile trecătoare.
+    pub fn request(&self, url: &str, headers: &[(&str, &str)], json: Option<&str>, cancel: &AtomicBool) -> Result<(u16, String, String)> {
+        let limit = Some(Duration::from_secs(60));
+        let mut wait = 1500;
+        for attempt in 1.. {
+            check(cancel)?;
+            let sent = match json {
+                Some(body) => {
+                    let mut r = self.agent.post(url).header("Content-Type", "application/json");
+                    for (k, v) in headers { r = r.header(*k, *v) }
+                    r.config().timeout_recv_body(limit).build().send(body)
+                }
+                None => {
+                    let mut r = self.agent.get(url);
+                    for (k, v) in headers { r = r.header(*k, *v) }
+                    r.config().timeout_recv_body(limit).build().call()
+                }
+            };
+            let read = sent.and_then(|mut r| {
+                let (status, at) = (r.status().as_u16(), r.get_uri().to_string());
+                Ok((status, at, r.body_mut().with_config().limit(60 << 20).lossy_utf8(true).read_to_string()?))
+            });
+            match read {
+                Ok(r) if !transient(r.0) || attempt == 4 => return Ok(r),
+                Err(e) if attempt == 4 => return Err(e).context("Eroare de rețea"),
+                _ => {}
+            }
+            pause(cancel, wait)?;
+            wait *= 2;
+        }
+        unreachable!()
+    }
+
+    pub fn playlist(&self, url: &str, referer: &str, cancel: &AtomicBool) -> Result<(String, String)> {
+        let (status, at, text) = self.request(url, &[("Referer", referer)], None, cancel)?;
+        if status != 200 { return Err(Refused(status).into()) }
+        Ok((at, text))
+    }
+
+    /// O bucată de video: fișierul apare la destinație doar când e complet. `range` înseamnă (început, lungime).
+    pub fn segment(&self, url: &str, range: Option<(u64, u64)>, referer: &str, dest: &Path, cancel: &AtomicBool) -> Result<()> {
+        let part = crate::names::with_suffix(dest, ".part");
+        for attempt in 0.. {
+            check(cancel)?;
+            match self.segment_once(url, range, referer, &part, cancel) {
+                Ok(()) => break,
+                Err(e) => {
+                    check(cancel)?;
+                    if e.is::<Refused>() || attempt == 4 { return Err(e) }
+                    pause(cancel, 1000 << attempt)?;
+                }
+            }
+        }
+        fs::rename(&part, dest).with_context(|| format!("Nu pot scrie {}", dest.display()))
+    }
+
+    fn segment_once(&self, url: &str, range: Option<(u64, u64)>, referer: &str, part: &Path, cancel: &AtomicBool) -> Result<()> {
+        let mut req = self.agent.get(url).header("Accept-Encoding", "identity").header("Referer", referer);
+        if let Some((from, len)) = range { req = req.header("Range", format!("bytes={from}-{}", from + len - 1)) }
+        let mut r = req.config().timeout_recv_body(Some(Duration::from_secs(120))).build().call()?;
+        let status = r.status().as_u16();
+        if transient(status) { bail!("Serverul e ocupat (cod {status})") }
+        if status != if range.is_some() { 206 } else { 200 } { return Err(Refused(status).into()) }
+        let total = range.map(|r| r.1).or_else(|| r.headers().get("content-length")?.to_str().ok()?.parse().ok());
+        let mut file = File::create(part).context("Nu pot scrie pe disc. Verifică spațiul liber")?;
+        let mut body = r.body_mut().as_reader();
+        let (mut buf, mut done) = (vec![0u8; 64 << 10], 0u64);
+        loop {
+            check(cancel)?;
+            let n = body.read(&mut buf)?;
+            if n == 0 { break }
+            file.write_all(&buf[..n]).context("Nu pot scrie pe disc. Verifică spațiul liber")?;
+            done += n as u64;
+        }
+        if total.is_some_and(|t| t != done) { bail!("Conexiunea s-a întrerupt") }
+        Ok(())
+    }
+
+    /// Cookie-urile sesiunii deschise de om în browser, doar pentru domeniul lor.
+    pub fn cookie(&self, domain: &str, name: &str, value: &str) {
+        let host = domain.trim_start_matches('.');
+        let Ok(uri) = format!("https://{host}/").parse::<ureq::http::Uri>() else { return };
+        if let Ok(c) = ureq::Cookie::parse(format!("{name}={value}; Domain={host}; Path=/; Secure"), &uri) { let _ = self.agent.cookie_jar_lock().insert(c, &uri); }
     }
 
     pub fn post(&self, url: &str, form: &[(String, String)]) -> Result<Page> {
@@ -190,3 +277,6 @@ impl std::fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
+
+/// Linkul semnat nu mai e valabil și trebuie cerut din nou.
+pub fn expired(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<Refused>(), Some(Refused(401 | 403 | 410))) }
