@@ -1,0 +1,49 @@
+# Cursuri Offline pentru Windows
+
+Salvează pe calculator cursurile la care ești înscris pe o platformă Tutor LMS (WordPress) și transcrie video-urile.
+Scris în Rust. Un singur `.exe`, fără instalare.
+
+## Ce face
+
+- Te loghezi cu contul tău. Parola merge doar către platformă și nu se salvează.
+- Ia toate cursurile bifate, cu toate modulele. Fiecare modul are folderul lui, cu lecțiile numerotate:
+
+```
+Cursuri offline/
+  Numele cursului/
+    00 - Despre curs.html
+    01 - Primul modul/
+      01 - Titlul lecției.html                 text, imagini, linkuri
+      01 - Titlul lecției.mp4                  video
+      01 - Titlul lecției.m4a                  sunet
+      01 - Titlul lecției - transcriere.txt    transcriere cu minutul la fiecare paragraf
+      01 - Fișier - Fișa de lucru.pdf          fișierele lecției
+```
+
+- Descarcă trei video-uri în paralel și transcrie pe măsură ce vin.
+- Dacă îl oprești sau pică netul, la următoarea pornire continuă de unde a rămas.
+- Ce nu s-a putut salva apare în fereastră și în `00 - Probleme.txt`.
+
+## Transcrierea
+
+Rulează local, cu whisper.cpp: pe placa video dacă are Vulkan (AMD, Intel, NVIDIA), altfel pe procesor (cu AVX2).
+La prima pornire se descarcă o singură dată uneltele (ffmpeg, modelul de transcriere; yt-dlp și Deno doar dacă lecțiile folosesc playere externe).
+Fiecare este verificată cu suma de control și stă în `%LOCALAPPDATA%\CursuriOffline`.
+
+## Ce nu face
+
+- Nu ocolește lecțiile blocate, protecția DRM sau conturile altora.
+- Nu pornește teste și nu bifează lecții ca terminate.
+
+Materialele aparțin autorilor. Folosește-le personal și respectă regulile platformei.
+
+## Compilare
+
+Din Linux, cu `mingw-w64`, `glslc`, `libvulkan-dev`, `spirv-headers`, `libclang` și ținta Rust `x86_64-pc-windows-gnu`:
+
+```
+CURSURI_ADRESA=https://platforma-ta.ro/dashboard/courses/ ./windows/build.sh
+```
+
+`CURSURI_ADRESA` e opțională: completează din start adresa platformei. Teste: `cargo test`.
+Fără fereastră: `CURSURI_PAROLA=... CursuriOffline --consola <adresă> <utilizator> <folder> [rapid]`.

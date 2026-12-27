@@ -1,0 +1,11 @@
+# ggml scoate prefixul „lib” pe Windows, iar Rust îl caută cu prefix.
+function(fix_ggml_names)
+    foreach(t ggml ggml-base ggml-cpu ggml-vulkan)
+        if(TARGET ${t})
+            set_target_properties(${t} PROPERTIES PREFIX "lib")
+        endif()
+    endforeach()
+endfunction()
+if(PROJECT_NAME STREQUAL "whisper.cpp")
+    cmake_language(DEFER CALL fix_ggml_names)
+endif()
