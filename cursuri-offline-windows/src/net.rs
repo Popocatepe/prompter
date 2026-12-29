@@ -111,6 +111,34 @@ impl Net {
         unreachable!()
     }
 
+    /// Trimite un fișier și așteaptă răspunsul. Lucrează pe alt fir, ca „Oprește” să nu aștepte după server.
+    pub fn upload(&self, url: &str, auth: &str, kind: &'static str, body: Vec<u8>, cancel: &AtomicBool) -> Result<(u16, String)> {
+        let body = std::sync::Arc::new(body);
+        for attempt in 0.. {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (agent, url, auth, body) = (self.agent.clone(), url.to_string(), auth.to_string(), body.clone());
+            std::thread::spawn(move || {
+                let sent = agent.post(&url).header("Authorization", auth).header("Content-Type", kind)
+                    .config().timeout_recv_response(Some(Duration::from_secs(660))).timeout_recv_body(Some(Duration::from_secs(120))).build().send(&body[..]);
+                let _ = tx.send(sent.and_then(|mut r| Ok((r.status().as_u16(), r.body_mut().with_config().limit(60 << 20).lossy_utf8(true).read_to_string()?))));
+            });
+            let sent = loop {
+                check(cancel)?;
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => bail!("Trimiterea s-a întrerupt"),
+                }
+            };
+            match sent {
+                Ok(r) if !transient(r.0) || attempt == 4 => return Ok(r),
+                Err(e) if attempt == 4 => return Err(e).context("Eroare de rețea"),
+                _ => pause(cancel, 2000 << attempt)?,
+            }
+        }
+        unreachable!()
+    }
+
     pub fn playlist(&self, url: &str, referer: &str, cancel: &AtomicBool) -> Result<(String, String)> {
         let (status, at, text) = self.request(url, &[("Referer", referer)], None, cancel)?;
         if status != 200 { return Err(Refused(status).into()) }

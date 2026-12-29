@@ -66,14 +66,17 @@ fn fetch_exe(net: &Net, zip: (&str, &str), name: &str, what: &str, cancel: &Atom
 }
 
 impl Tools {
-    pub fn prepare(net: &Net, quality: Quality, cancel: &AtomicBool, report: Report) -> Result<Tools> {
+    /// `quality` e modelul pentru transcrierea pe calculator.
+    pub fn prepare(net: &Net, quality: Option<Quality>, cancel: &AtomicBool, report: Report) -> Result<Tools> {
         fs::create_dir_all(home())?;
         let ffmpeg = if cfg!(windows) { fetch_exe(net, FFMPEG, "ffmpeg.exe", "Pregătesc: convertorul audio (100 MB, o singură dată)", cancel, report)? } else { "ffmpeg".into() };
+        let vad = home().join("silero-v5.1.2.bin");
+        // Pe internet nu e nevoie de model.
+        let Some(quality) = quality else { return Ok(Tools { net: net.clone(), ffmpeg, model: PathBuf::new(), vad, player: Mutex::new(None) }) };
         let model = quality.model();
         let path = home().join(model.0.rsplit('/').next().unwrap());
         let size = if quality == Quality::Best { "570 MB" } else { "190 MB" };
         fetch(net, model, &path, &format!("Pregătesc: modelul de transcriere ({size}, o singură dată)"), cancel, report)?;
-        let vad = home().join("silero-v5.1.2.bin");
         fetch(net, VAD, &vad, "Pregătesc: detectorul de voce", cancel, report)?;
         Ok(Tools { net: net.clone(), ffmpeg, model: path, vad, player: Mutex::new(None) })
     }

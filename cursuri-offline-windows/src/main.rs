@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod browser;
+mod cloud;
 mod hls;
 mod job;
 mod names;
@@ -56,7 +57,12 @@ fn console_lessons(args: &[String]) -> i32 {
 
 fn show(folder: &str, rest: &[String], work: impl FnOnce(&job::Options, std::sync::mpsc::Sender<job::Event>) + Send, end: impl FnOnce()) -> i32 {
     let quality = if rest.iter().any(|r| r == "rapid") { tools::Quality::Fast } else { tools::Quality::Best };
-    let opt = job::Options { folder: folder.into(), quality, language: "ro".into() };
+    // „internet”: transcrie cu Deepgram, cu cheia din variabila CURSURI_DEEPGRAM sau cea salvată în fereastră.
+    let cloud = if rest.iter().any(|r| r == "internet") {
+        let Some(key) = std::env::var("CURSURI_DEEPGRAM").ok().or_else(cloud::saved_key) else { println!("DEEPGRAM: lipsește cheia"); return 1 };
+        Some(key)
+    } else { None };
+    let opt = job::Options { folder: folder.into(), quality, language: "ro".into(), cloud };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|t| {
         t.spawn(|| work(&opt, tx));

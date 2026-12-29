@@ -1,4 +1,5 @@
 //! Fereastra: conectarea la platformă sau la Whop, alegerea cursurilor și mersul descărcării.
+use crate::cloud;
 use crate::job::{self, Event, Options, Source, State};
 use crate::site::{Course, Site, start_url};
 use crate::tools::{self, Quality};
@@ -17,12 +18,12 @@ const ADDRESS: &str = match option_env!("CURSURI_ADRESA") { Some(a) => a, None =
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-struct Saved { address: String, user: String, folder: PathBuf, quality: Quality, language: String, whop: bool, whop_id: String, whop_link: String, whop_course: String }
+struct Saved { address: String, user: String, folder: PathBuf, quality: Quality, language: String, cloud: bool, whop: bool, whop_id: String, whop_link: String, whop_course: String }
 
 impl Default for Saved {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
-        Saved { address: ADDRESS.into(), user: String::new(), folder: home.join("Cursuri offline"), quality: Quality::Best, language: "ro".into(), whop: false, whop_id: String::new(), whop_link: String::new(), whop_course: String::new() }
+        Saved { address: ADDRESS.into(), user: String::new(), folder: home.join("Cursuri offline"), quality: Quality::Best, language: "ro".into(), cloud: false, whop: false, whop_id: String::new(), whop_link: String::new(), whop_course: String::new() }
     }
 }
 
@@ -35,6 +36,9 @@ struct Line { place: String, title: String, state: State }
 struct App {
     saved: Saved,
     pass: String,
+    /// Cheia scrisă acum; `has_key` înseamnă că una e deja salvată, criptată.
+    key: String,
+    has_key: bool,
     screen: Screen,
     login: Option<Receiver<Login>>,
     error: Option<String>,
@@ -126,7 +130,7 @@ impl App {
         style(ctx);
         let mut saved: Saved = std::fs::read(tools::home().join("setari.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if saved.address.is_empty() { saved.address = ADDRESS.into() }
-        App { saved, pass: String::new(), screen: Screen::Login, login: None, error: None, source: None, connected: whop::connected(), watching: false, chapter: Arc::default(), courses: vec![], events: None, cancel: Arc::default(), status: Default::default(), engine: String::new(), lines: vec![], finished: None, only_problems: false }
+        App { saved, pass: String::new(), key: String::new(), has_key: cloud::saved_key().is_some(), screen: Screen::Login, login: None, error: None, source: None, connected: whop::connected(), watching: false, chapter: Arc::default(), courses: vec![], events: None, cancel: Arc::default(), status: Default::default(), engine: String::new(), lines: vec![], finished: None, only_problems: false }
     }
 
     fn store(&self) {
@@ -163,9 +167,17 @@ impl App {
     }
 
     fn begin(&mut self) {
+        self.error = None;
+        if self.saved.cloud && !self.has_key {
+            if let Err(e) = cloud::save_key(&self.key) { self.error = Some(format!("{e:#}")); return }
+            self.has_key = true;
+            self.key.clear();
+        }
+        let key = if self.saved.cloud { cloud::saved_key() } else { None };
+        if self.saved.cloud && key.is_none() { self.has_key = false; self.error = Some("Nu pot citi cheia Deepgram. Lipește-o din nou".into()); return }
         self.store();
         let chosen: Vec<Course> = self.courses.iter().filter(|c| c.1).map(|c| c.0.clone()).collect();
-        let opt = Options { folder: self.saved.folder.clone(), quality: self.saved.quality, language: self.saved.language.clone() };
+        let opt = Options { folder: self.saved.folder.clone(), quality: self.saved.quality, language: self.saved.language.clone(), cloud: key };
         self.cancel = Arc::default();
         let (tx, rx) = channel();
         let cancel = self.cancel.clone();
@@ -293,19 +305,41 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(RichText::new("Transcriere").color(theme(ui).soft));
-            ui.radio_value(&mut self.saved.quality, Quality::Best, "Precisă: recomandată pentru română");
-            ui.radio_value(&mut self.saved.quality, Quality::Fast, "Rapidă: mai multe greșeli, bună pentru laptopuri lente");
+            ui.spacing_mut().interact_size.y = 24.0;
+            for (cloud, quality, text) in [(true, self.saved.quality, "Pe internet: nu încarcă laptopul, gratuit în limita creditului Deepgram"), (false, Quality::Best, "Pe laptop, precisă: cere un laptop puternic"), (false, Quality::Fast, "Pe laptop, rapidă: mai multe greșeli")] {
+                if ui.radio(self.saved.cloud == cloud && self.saved.quality == quality, text).clicked() { (self.saved.cloud, self.saved.quality) = (cloud, quality) }
+                if cloud && self.saved.cloud { self.key_form(ui) }
+            }
+            ui.spacing_mut().interact_size.y = 34.0;
             ui.horizontal(|ui| {
                 ui.label("Limba din video-uri");
                 for (code, name) in [("ro", "Română"), ("en", "Engleză"), ("auto", "Detectează")] { ui.selectable_value(&mut self.saved.language, code.to_string(), name); }
             });
         });
         ui.add_space(4.0);
+        if let Some(e) = &self.error { ui.label(RichText::new(e).color(theme(ui).bad)); }
         ui.horizontal(|ui| {
             let n = self.courses.iter().filter(|c| c.1).count();
-            if self.watching { if primary(ui, true, "Deschide browserul") { self.begin() } }
-            else if primary(ui, n > 0, if n == self.courses.len() { "Descarcă tot" } else { "Descarcă ce e bifat" }) { self.begin() }
-            ui.label(RichText::new("Prima pornire descarcă și uneltele de transcriere.").small().color(theme(ui).soft));
+            let voice = !self.saved.cloud || self.has_key || cloud::valid_key(&self.key);
+            if self.watching { if primary(ui, voice, "Deschide browserul") { self.begin() } }
+            else if primary(ui, voice && n > 0, if n == self.courses.len() { "Descarcă tot" } else { "Descarcă ce e bifat" }) { self.begin() }
+            ui.label(RichText::new("Prima pornire descarcă și uneltele necesare.").small().color(theme(ui).soft));
+        });
+    }
+
+    fn key_form(&mut self, ui: &mut egui::Ui) {
+        let soft = theme(ui).soft;
+        ui.indent("deepgram", |ui| {
+            if self.has_key {
+                ui.horizontal(|ui| {
+                    ui.label("Cheia Deepgram e salvată pe acest laptop.");
+                    if ui.link("Șterge cheia").clicked() { cloud::forget_key(); self.has_key = false }
+                });
+            } else {
+                ui.horizontal(|ui| { ui.label("1. Fă un cont gratuit, fără card:"); if ui.link("deschide Deepgram").clicked() { crate::system::open(cloud::SIGNUP) } });
+                field(ui, "2. La „API Keys” creează o cheie și lipește-o aici, o singură dată. Nu o da nimănui.", &mut self.key, true);
+            }
+            ui.label(RichText::new("Sunetul pleacă la Deepgram (servere din UE), cu cererea să nu fie păstrat. Cere acordul creatorului. Fără card nu poți fi taxat.").small().color(soft));
         });
     }
 

@@ -4,7 +4,8 @@ use crate::names::{self, clean, from_url, numbered, with_suffix};
 use crate::net::{Net, check, expired, pause};
 use crate::site::{Content, Course, Item, Kind, Media, Module, Outline};
 use crate::tools::{Quality, Tools, audio_codec, extract_audio};
-use crate::transcribe::Transcriber;
+use crate::cloud::Cloud;
+use crate::transcribe::{Segment, Transcriber};
 use crate::{hls, save, whop};
 use anyhow::{Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
@@ -15,9 +16,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 const DOWNLOADS: usize = 3;
+const UPLOADS: usize = 4;
 
-#[derive(Clone, Debug)]
-pub struct Options { pub folder: PathBuf, pub quality: Quality, pub language: String }
+pub struct Options {
+    pub folder: PathBuf,
+    pub quality: Quality,
+    pub language: String,
+    /// Cheia Deepgram, dacă transcrierea se face pe internet.
+    pub cloud: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State { Waiting, Working(String, f32), Done(String), Problem(String) }
@@ -114,7 +121,7 @@ fn work(source: &dyn Source, courses: &[Course], opt: &Options, cancel: &AtomicB
     let names = source.names();
     let root = names.root(&opt.folder);
     fs::create_dir_all(&root).map_err(|e| anyhow!("Nu pot folosi folderul ales: {e}"))?;
-    let tools = Tools::prepare(source.net(), opt.quality, cancel, &status)?;
+    let (tools, voice) = ready(source.net(), opt, cancel, &status)?;
 
     let (mut plans, mut rows, mut course_problems): (Vec<Plan>, Vec<Arc<Row>>, Vec<Vec<String>>) = (vec![], vec![], vec![]);
     let course_dirs = unique(courses.iter().map(|c| names.course(&root, &c.title)).collect());
@@ -138,7 +145,7 @@ fn work(source: &dyn Source, courses: &[Course], opt: &Options, cancel: &AtomicB
     if plans.is_empty() { bail!("Nu am găsit lecții. {}", course_problems.concat().join(" · ")) }
 
     let shared = Shared { net: source.net(), source: Some(source), names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::new(rows) };
-    pipeline(&shared, &opt.language, |clips| for p in &plans {
+    pipeline(&shared, voice, |clips| for p in &plans {
         if check(cancel).is_err() { shared.finish(p.row); continue }
         shared.working(p.row, "Citesc lecția", 0.0);
         if let Err(e) = lesson(&shared, source, p, clips) { shared.problem(p.row, format!("{e:#}")) }
@@ -159,8 +166,23 @@ fn report(s: &Shared, dirs: &[PathBuf], course_problems: Vec<Vec<String>>) -> Re
     Ok(total)
 }
 
-/// Trei descărcări în paralel și o transcriere, cât timp `feed` trimite video-uri.
-fn pipeline(shared: &Shared, language: &str, feed: impl FnOnce(&Sender<Clip>)) {
+/// Cine transcrie: procesul local sau Deepgram.
+enum Voice { Laptop(Transcriber), Internet(Cloud) }
+
+fn ready(net: &Net, opt: &Options, cancel: &AtomicBool, status: &(dyn Fn(&str, f32) + Sync)) -> Result<(Tools, Voice)> {
+    let Some(key) = &opt.cloud else {
+        let tools = Tools::prepare(net, Some(opt.quality), cancel, status)?;
+        let whisper = Transcriber::new(&tools, &opt.language);
+        return Ok((tools, Voice::Laptop(whisper)));
+    };
+    status("Verific cheia Deepgram", 0.0);
+    let cloud = Cloud::new(key, &opt.language);
+    cloud.verify(cancel)?;
+    Ok((Tools::prepare(net, None, cancel, status)?, Voice::Internet(cloud)))
+}
+
+/// Trei descărcări în paralel, cât timp `feed` trimite video-uri. Transcrierile: una pe laptop sau mai multe pe internet.
+fn pipeline(shared: &Shared, voice: Voice, feed: impl FnOnce(&Sender<Clip>)) {
     let (clips_in, clips) = channel::<Clip>();
     let (sound_in, sounds) = channel::<Sound>();
     let clips = Arc::new(Mutex::new(clips));
@@ -173,8 +195,26 @@ fn pipeline(shared: &Shared, language: &str, feed: impl FnOnce(&Sender<Clip>)) {
             });
         }
         drop(sound_in);
-        let mut whisper = Transcriber::new(shared.tools, language);
-        t.spawn(move || transcribe_all(shared, &mut whisper, sounds));
+        let sounds = Arc::new(Mutex::new(sounds));
+        match voice {
+            Voice::Laptop(mut whisper) => { t.spawn(move || {
+                let mut engine = String::new();
+                transcribe_all(shared, &sounds, &mut |j| {
+                    let r = whisper.run(&j.file, shared.cancel, &mut |p| shared.working(j.row, "Transcriu", p));
+                    if engine != whisper.engine { engine = whisper.engine.clone(); shared.send(Event::Engine(engine.clone())) }
+                    r
+                })
+            }); }
+            Voice::Internet(cloud) => {
+                shared.send(Event::Engine("internet, cu Deepgram".into()));
+                let _ = fs::create_dir_all(&shared.temp);
+                let cloud = Arc::new(cloud);
+                for _ in 0..UPLOADS {
+                    let (cloud, sounds) = (cloud.clone(), sounds.clone());
+                    t.spawn(move || transcribe_all(shared, &sounds, &mut |j| cloud.run(&shared.tools.ffmpeg, &j.file, &shared.temp.join(format!("{}.ogg", short(&j.text))), shared.cancel)));
+                }
+            }
+        }
         feed(&clips_in);
         drop(clips_in);
     });
@@ -187,13 +227,13 @@ fn follow(course: &str, chapter: &Mutex<String>, opt: &Options, cancel: &AtomicB
     let root = names.root(&opt.folder);
     fs::create_dir_all(&root).map_err(|e| anyhow!("Nu pot folosi folderul ales: {e}"))?;
     let net = Net::new();
-    let tools = Tools::prepare(&net, opt.quality, cancel, &status)?;
+    let (tools, voice) = ready(&net, opt, cancel, &status)?;
     let dir = root.join(names.course(&root, course));
     status("Pornesc browserul", 0.0);
     let mut browser = Browser::open(&net, cancel)?;
     let shared = Shared { net: &net, source: None, names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::default() };
     status("Conectează-te în browser și deschide lecțiile pe rând. Când ai terminat, închide browserul", 0.0);
-    pipeline(&shared, &opt.language, |clips| std::thread::scope(|t| {
+    pipeline(&shared, voice, |clips| std::thread::scope(|t| {
         // Salvarea are firul ei: browserul nu trebuie să aștepte după un fișier mare.
         let (lessons, queue) = channel::<(Opened, String)>();
         let (shared, dir) = (&shared, &dir);
@@ -419,15 +459,12 @@ fn throttled(f: impl Fn(u64, u64)) -> impl Fn(u64, u64) {
     move |d, t| if d == t || last.get().elapsed().as_millis() > 200 { last.set(std::time::Instant::now()); f(d, t) }
 }
 
-fn transcribe_all(s: &Shared, whisper: &mut Transcriber, sounds: Receiver<Sound>) {
-    let mut engine = String::new();
-    for j in sounds {
+fn transcribe_all(s: &Shared, sounds: &Mutex<Receiver<Sound>>, run: &mut dyn FnMut(&Sound) -> Result<Vec<Segment>>) {
+    loop {
+        let Ok(j) = sounds.lock().unwrap().recv() else { break };
         if check(s.cancel).is_ok() {
             s.working(j.row, "Transcriu", 0.0);
-            let r = whisper.run(&j.file, s.cancel, &mut |p| s.working(j.row, "Transcriu", p))
-                .and_then(|seg| save::transcript(&j.text, &j.title, &j.place, &seg));
-            match r { Ok(()) => s.note(j.row, "transcris"), Err(e) => s.problem(j.row, format!("Transcriere: {e:#}")) }
-            if engine != whisper.engine { engine = whisper.engine.clone(); s.send(Event::Engine(engine.clone())) }
+            match run(&j).and_then(|seg| save::transcript(&j.text, &j.title, &j.place, &seg)) { Ok(()) => s.note(j.row, "transcris"), Err(e) => s.problem(j.row, format!("Transcriere: {e:#}")) }
         }
         s.finish(j.row);
     }

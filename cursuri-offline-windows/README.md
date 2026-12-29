@@ -44,7 +44,13 @@ Regulile Whop (https://whop.com/tos/) limitează copierea și accesul automat. C
 
 ## Transcrierea
 
-Rulează local, cu whisper.cpp: pe placa video dacă are Vulkan (AMD, Intel, NVIDIA), altfel pe procesor (cu AVX2).
+Două variante, alese în aplicație:
+
+- **Pe internet**, cu [Deepgram](https://deepgram.com/pricing): laptopul nu e încărcat și nu se descarcă niciun model. E nevoie de un cont gratuit (fără card) și de o cheie API,
+  care se păstrează criptată cu contul tău Windows. Pleacă doar sunetul, mono și comprimat, către serverele din UE, cu `mip_opt_out=true`: nu e păstrat după procesare și nu e folosit la antrenare.
+  Patru transcrieri în paralel. Când se termină creditul, aplicația spune asta, iar restul se poate face pe laptop.
+- **Pe laptop**, cu whisper.cpp: pe placa video dacă are Vulkan (AMD, Intel, NVIDIA), altfel pe procesor (cu AVX2).
+
 La prima pornire se descarcă o singură dată uneltele (ffmpeg, modelul de transcriere; yt-dlp și Deno doar dacă lecțiile folosesc playere externe).
 Fiecare este verificată cu suma de control și stă în `%LOCALAPPDATA%\CursuriOffline`.
 
@@ -66,3 +72,4 @@ CURSURI_ADRESA=https://platforma-ta.ro/dashboard/courses/ ./windows/build.sh
 `CURSURI_ADRESA` e opțională: completează din start adresa platformei. Teste: `cargo test`.
 Fără fereastră: `CURSURI_PAROLA=... CursuriOffline --consola <adresă> <utilizator> <folder> [rapid]`.
 Pentru Whop: `CursuriOffline --whop <app_id> <link> <folder> [rapid]` sau `--whop-lectii <curs> <capitol> <folder> [rapid]`.
+Cu `internet` în loc de `rapid` transcrie cu Deepgram, cu cheia din `CURSURI_DEEPGRAM` sau cu cea salvată în fereastră.

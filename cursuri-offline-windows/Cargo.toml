@@ -1,6 +1,6 @@
 [package]
 name = "cursuri-offline"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Salvează pe calculator cursurile tale de pe o platformă Tutor LMS sau de pe Whop, cu transcrierea video-urilor"
 publish = false
