@@ -115,7 +115,15 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> egui::Response {
     let id = ui.label(RichText::new(label).color(theme(ui).soft)).id;
-    ui.add(TextEdit::singleline(value).password(password).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))).labelled_by(id)
+    let r = ui.add(TextEdit::singleline(value).password(password).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))).labelled_by(id);
+    // Meniul de la clic dreapta. Comanda ajunge la câmpul care are focusul.
+    r.context_menu(|ui| {
+        let mut item = |name: &str, command: egui::ViewportCommand| if ui.button(name).clicked() { r.request_focus(); ui.ctx().send_viewport_cmd(command); ui.close() };
+        item("Lipește", egui::ViewportCommand::RequestPaste);
+        if !password { item("Copiază", egui::ViewportCommand::RequestCopy); item("Decupează", egui::ViewportCommand::RequestCut) }
+        if ui.button("Șterge tot").clicked() { value.clear(); r.request_focus(); ui.close() }
+    });
+    r
 }
 
 fn bar(ui: &mut egui::Ui, p: f32) {

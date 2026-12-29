@@ -1,6 +1,6 @@
 [package]
 name = "cursuri-offline"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "Salvează pe calculator cursurile tale de pe o platformă Tutor LMS sau de pe Whop, cu transcrierea video-urilor"
 publish = false
@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11"] }
 getrandom = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 regex = "1"
