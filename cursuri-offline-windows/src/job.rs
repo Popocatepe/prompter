@@ -2,7 +2,8 @@
 use crate::browser::{Browser, Next, Opened, stream};
 use crate::names::{self, clean, from_url, numbered, with_suffix};
 use crate::net::{Net, check, expired, pause};
-use crate::site::{Content, Course, Item, Kind, Media, Module, Outline};
+use crate::documents::{Found, Links, is_google};
+use crate::site::{Content, Course, EMBED, Item, Kind, LOCKED, Media, Module, Outline, is_player};
 use crate::tools::{Quality, Tools, audio_codec, extract_audio};
 use crate::cloud::Cloud;
 use crate::transcribe::{Segment, Transcriber};
@@ -74,7 +75,7 @@ struct Row { course: usize, name: String, left: AtomicUsize, problems: Mutex<Vec
 struct Clip { row: usize, media: Media, origin: Option<(Item, usize)>, referer: String, base: PathBuf, title: String, place: String }
 struct Sound { row: usize, file: PathBuf, text: PathBuf, title: String, place: String }
 
-struct Shared<'a> { net: &'a Net, source: Option<&'a dyn Source>, names: Names, tools: &'a Tools, temp: PathBuf, cancel: &'a AtomicBool, events: Sender<Event>, rows: Mutex<Vec<Arc<Row>>> }
+struct Shared<'a> { net: &'a Net, links: &'a Links, source: Option<&'a dyn Source>, names: Names, tools: &'a Tools, temp: PathBuf, cancel: &'a AtomicBool, events: Sender<Event>, rows: Mutex<Vec<Arc<Row>>> }
 
 impl Shared<'_> {
     fn send(&self, e: Event) { let _ = self.events.send(e); }
@@ -92,8 +93,6 @@ impl Shared<'_> {
             else { State::Done(r.notes.lock().unwrap().join(" · ")) }));
     }
 }
-
-const LOCKED: &str = "Lecția nu e deschisă pentru contul tău. Când se deschide, pornește din nou descărcarea";
 
 struct Plan { row: usize, item: Item, dir: PathBuf, stem: String, place: String }
 
@@ -123,6 +122,7 @@ fn work(source: &dyn Source, courses: &[Course], opt: &Options, cancel: &AtomicB
     fs::create_dir_all(&root).map_err(|e| anyhow!("Nu pot folosi folderul ales: {e}"))?;
     let (tools, voice) = ready(source.net(), opt, cancel, &status)?;
 
+    let links = Links::default();
     let (mut plans, mut rows, mut course_problems): (Vec<Plan>, Vec<Arc<Row>>, Vec<Vec<String>>) = (vec![], vec![], vec![]);
     let course_dirs = unique(courses.iter().map(|c| names.course(&root, &c.title)).collect());
     for (ci, course) in courses.iter().enumerate() {
@@ -133,7 +133,7 @@ fn work(source: &dyn Source, courses: &[Course], opt: &Options, cancel: &AtomicB
             Ok(o) => {
                 let title = &course.title;
                 fs::create_dir_all(&dir)?;
-                for (name, url) in &o.extra { if let Err(e) = about(source, &dir, name, url, title, cancel) { check(cancel)?; missing.push(format!("{name}: {e:#}")) } }
+                for (name, url) in &o.extra { if let Err(e) = about(source, &links, &dir, name, url, title, cancel, &mut |p| missing.push(format!("{name}: {p}"))) { check(cancel)?; missing.push(format!("{name}: {e:#}")) } }
                 for (mi, m) in o.modules.iter().enumerate() { module(&dir, title, ci, mi, o.modules.len(), m, source, &mut plans, &mut rows)?; }
             }
             Err(e) => { check(cancel)?; missing.push(format!("{}: {e:#}", course.title)) }
@@ -144,7 +144,7 @@ fn work(source: &dyn Source, courses: &[Course], opt: &Options, cancel: &AtomicB
     status("", 0.0);
     if plans.is_empty() { bail!("Nu am găsit lecții. {}", course_problems.concat().join(" · ")) }
 
-    let shared = Shared { net: source.net(), source: Some(source), names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::new(rows) };
+    let shared = Shared { net: source.net(), links: &links, source: Some(source), names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::new(rows) };
     pipeline(&shared, voice, |clips| for p in &plans {
         if check(cancel).is_err() { shared.finish(p.row); continue }
         shared.working(p.row, "Citesc lecția", 0.0);
@@ -231,7 +231,8 @@ fn follow(course: &str, chapter: &Mutex<String>, opt: &Options, cancel: &AtomicB
     let dir = root.join(names.course(&root, course));
     status("Pornesc browserul", 0.0);
     let mut browser = Browser::open(&net, cancel)?;
-    let shared = Shared { net: &net, source: None, names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::default() };
+    let links = Links::default();
+    let shared = Shared { net: &net, links: &links, source: None, names, tools: &tools, temp: opt.folder.join(".descarcare"), cancel, events: events.clone(), rows: Mutex::default() };
     status("Conectează-te în browser și deschide lecțiile pe rând. Când ai terminat, închide browserul", 0.0);
     pipeline(&shared, voice, |clips| std::thread::scope(|t| {
         // Salvarea are firul ei: browserul nu trebuie să aștepte după un fișier mare.
@@ -289,7 +290,7 @@ fn opened(s: &Shared, dir: &Path, course: &str, chapter: &str, l: Opened, seen: 
     let (p, had) = seen.lessons.get_mut(&key).unwrap();
     *had = n;
     s.working(p.row, "Citesc lecția", 0.0);
-    if let Err(e) = keep(s, p, &c, from, clips) { s.problem(p.row, format!("{e:#}")) }
+    if let Err(e) = keep(s, p, c, from, clips) { s.problem(p.row, format!("{e:#}")) }
     s.finish(p.row);
 }
 
@@ -315,11 +316,14 @@ fn unique(names: Vec<String>) -> Vec<String> {
     names.into_iter().map(|n| { let k = seen.entry(n.to_lowercase()).or_insert(0); *k += 1; if *k > 1 { format!("{n} ({k})") } else { n } }).collect()
 }
 
-fn about(source: &dyn Source, dir: &Path, name: &str, url: &str, place: &str, cancel: &AtomicBool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn about(source: &dyn Source, links: &Links, dir: &Path, name: &str, url: &str, place: &str, cancel: &AtomicBool, problem: &mut dyn FnMut(String)) -> Result<()> {
     let Some(mut c) = source.lesson(&Item { title: name.into(), url: url.into(), kind: Kind::Other }, cancel)? else { return Ok(()) };
-    if c.body.is_empty() { return Ok(()) }
+    if c.body.is_empty() && c.files.is_empty() { return Ok(()) }
     c.links.extend(c.media.drain(..).map(|m| ("Video".to_string(), m.url().to_string())));
-    let files = attachments(source.net(), Names::Tutor, dir, "00", &c.files, cancel, &mut |_| {})?;
+    for m in &c.missing { problem(m.clone()) }
+    let g = gather(source.net(), links, Names::Tutor, "00", &format!("00 - {name}"), name, &mut c, cancel, problem)?;
+    let files = attachments(source.net(), dir, g.files, cancel, problem)?;
     save::lesson(source.net(), &dir.join(format!("00 - {name}.html")), &save::Lesson { title: name, place, url, note: None }, &c, &[], &files)
 }
 
@@ -342,27 +346,94 @@ fn module(dir: &Path, course: &str, ci: usize, mi: usize, count: usize, m: &Modu
     Ok(())
 }
 
-fn attachments(net: &Net, style: Names, dir: &Path, number: &str, files: &[(String, String)], cancel: &AtomicBool, problem: &mut dyn FnMut(String)) -> Result<Vec<(String, String)>> {
-    let mut names = vec![];
-    for (title, url) in files {
-        if style == Names::Whop { names.push(whop::file_name(number, title, url)); continue }
-        let (stem, ext) = from_url(url);
-        let shown = title.strip_suffix(&format!("({ext})")).unwrap_or(title).trim();
-        let base = clean(if shown.is_empty() { &stem } else { shown }, 60);
-        let base = base.strip_suffix(&format!(".{ext}")).unwrap_or(&base).to_string();
-        names.push((format!("{number} - Fișier - {base}"), ext));
+const PARTIAL: &str = "Folderul Google Drive e foarte mare: am luat doar o parte. Restul se descarcă din browser, din linkul lecției";
+
+/// Un fișier de adus lângă lecție: `stem.ext`.
+struct Attached { title: String, url: String, stem: String, ext: String }
+
+#[derive(Default)]
+struct Gathered {
+    files: Vec<Attached>,
+    /// Playerele care s-au dovedit documente, după poziția în lecție.
+    documents: HashSet<usize>,
+    /// Video-uri găsite în linkuri: (numele fișierului, video).
+    videos: Vec<(String, Media)>,
+}
+
+/// Strânge fișierele platformei și documentele din playere și din linkuri. Ce nu e fișier rămâne link.
+#[allow(clippy::too_many_arguments)]
+fn gather(net: &Net, links: &Links, style: Names, number: &str, stem: &str, lesson: &str, c: &mut Content, cancel: &AtomicBool, problem: &mut dyn FnMut(String)) -> Result<Gathered> {
+    let mut g = Gathered::default();
+    for (title, url) in &c.files {
+        let (stem, ext) = if style == Names::Whop { whop::file_name(number, title, url) } else {
+            let (from_link, mut ext) = from_url(url);
+            if ext.is_empty() && let Ok(Found::File { ext: e, .. }) = links.look(net, url, "", cancel) { ext = e }
+            let shown = title.strip_suffix(&format!("({ext})")).or(title.strip_suffix("()")).unwrap_or(title).trim();
+            let base = clean(if shown.is_empty() { &from_link } else { shown }, 60);
+            (format!("{number} - Fișier - {}", base.strip_suffix(&format!(".{ext}")).unwrap_or(&base)), ext)
+        };
+        g.files.push(Attached { title: title.clone(), url: url.clone(), stem, ext });
     }
-    let (names, ends): (Vec<_>, Vec<_>) = names.into_iter().unzip();
+    let named = |name: &str| if style == Names::Whop { format!("{number} - {}", names::whop(name, "fisier", 60)) } else { format!("{number} - Fișier - {}", clean(name, 60)) };
+    let mut queue: std::collections::VecDeque<(String, String)> = Default::default();
+
+    for (i, m) in c.media.iter().enumerate() {
+        let Media::Player(u) = m else { continue };
+        let Ok(at) = url::Url::parse(u) else { continue };
+        let google = is_google(&at);
+        if !google && is_player(&at) { continue }
+        let found = match links.look(net, u, "", cancel) {
+            Ok(f) => f,
+            Err(e) => { check(cancel)?; if !google { continue } Found::Refused(format!("{e:#}")) }
+        };
+        match found {
+            Found::Video { .. } | Found::Page => continue,
+            Found::File { url, ext, .. } => g.files.push(Attached { title: lesson.into(), url, stem: if i == 0 { stem.into() } else { format!("{stem} ({})", i + 1) }, ext }),
+            Found::Folder(list, all) => { if !all { problem(PARTIAL.into()) } queue.extend(list) }
+            Found::Text(html) => c.body.push_str(&html),
+            Found::Refused(why) => problem(why),
+        }
+        g.documents.insert(i);
+        c.links.push(("Documentul original".into(), u.clone()));
+    }
+
+    let own = url::Url::parse(&c.page).ok().and_then(|u| u.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())).unwrap_or_default();
+    let mut seen: HashSet<String> = g.documents.iter().map(|i| c.media[*i].url().to_string()).collect();
+    queue.extend(c.links.iter().cloned());
+    while let Some((title, link)) = queue.pop_front() {
+        check(cancel)?;
+        if !seen.insert(link.clone()) { continue }
+        let label = if title.is_empty() { link.as_str() } else { title.as_str() };
+        match links.look(net, &link, &own, cancel) {
+            Err(e) => { check(cancel)?; problem(format!("Linkul „{label}”: {e:#}")) }
+            Ok(Found::Refused(why)) => problem(format!("Linkul „{label}”: {why}")),
+            Ok(Found::Page) => if title == EMBED { problem(format!("Conținut inclus în lecție, care nu e fișier: am păstrat doar linkul {link}")) },
+            Ok(Found::Folder(list, all)) => { if !all { problem(PARTIAL.into()) } for x in list.into_iter().rev() { queue.push_front(x) } }
+            Ok(Found::Text(html)) => c.body.push_str(&format!("<h2>{}</h2>{html}", crate::site::escape(label))),
+            Ok(Found::Video { media, name }) => g.videos.push((named(if name.is_empty() { &title } else { &name }), media)),
+            Ok(Found::File { url, name, ext }) => {
+                if g.files.iter().any(|f| f.url == url) { continue }
+                // Un link „aici” nu spune nimic; atunci rămâne numele din adresă.
+                let name = if !name.is_empty() { name } else if title.chars().count() > 5 && !title.contains("://") && title != EMBED { title } else { from_url(&link).0 };
+                g.files.push(Attached { stem: named(&name), title: name, url, ext });
+            }
+        }
+    }
+    Ok(g)
+}
+
+fn attachments(net: &Net, dir: &Path, files: Vec<Attached>, cancel: &AtomicBool, problem: &mut dyn FnMut(String)) -> Result<Vec<(String, String)>> {
+    let names = unique(files.iter().map(|f| f.stem.clone()).collect());
     let mut out = vec![];
-    for (((title, url), name), ext) in files.iter().zip(unique(names)).zip(ends) {
-        let name = if ext.is_empty() { name } else { format!("{name}.{ext}") };
+    for (f, stem) in files.into_iter().zip(names) {
+        let name = if f.ext.is_empty() { stem } else { format!("{stem}.{}", f.ext) };
         let dest = dir.join(&name);
-        if !dest.exists() && let Err(e) = net.download(url, None, &dest, cancel, &|_, _| {}) {
+        if !dest.exists() && let Err(e) = net.download(&f.url, None, &dest, cancel, &|_, _| {}) {
             check(cancel)?;
-            problem(format!("Fișierul „{}”: {e:#}", if title.is_empty() { &name } else { title }));
+            problem(format!("Fișierul „{}”: {e:#}", if f.title.is_empty() { &name } else { &f.title }));
             continue;
         }
-        out.push((if title.is_empty() { name.clone() } else { title.clone() }, name));
+        out.push((if f.title.is_empty() { name.clone() } else { f.title }, name));
     }
     Ok(out)
 }
@@ -370,26 +441,29 @@ fn attachments(net: &Net, style: Names, dir: &Path, number: &str, files: &[(Stri
 fn lesson(s: &Shared, source: &dyn Source, p: &Plan, clips: &Sender<Clip>) -> Result<()> {
     if p.item.url.is_empty() { bail!("{LOCKED}") }
     let Some(c) = source.lesson(&p.item, s.cancel)? else { bail!("{LOCKED}") };
-    keep(s, p, &c, 0, clips)
+    keep(s, p, c, 0, clips)
 }
 
 /// Scrie pagina lecției și fișierele ei, apoi pune la rând video-urile de la `from` încolo.
-fn keep(s: &Shared, p: &Plan, c: &Content, from: usize, clips: &Sender<Clip>) -> Result<()> {
+fn keep(s: &Shared, p: &Plan, mut c: Content, from: usize, clips: &Sender<Clip>) -> Result<()> {
     let number = if s.names == Names::Whop { &p.stem } else { p.stem.split(" - ").next().unwrap_or("00") };
-    let files = attachments(s.net, s.names, &p.dir, number, &c.files, s.cancel, &mut |e| s.problem(p.row, e))?;
+    let g = gather(s.net, s.links, s.names, number, &p.stem, &p.item.title, &mut c, s.cancel, &mut |e| s.problem(p.row, e))?;
+    let files = attachments(s.net, &p.dir, g.files, s.cancel, &mut |e| s.problem(p.row, e))?;
     for m in &c.missing { s.problem(p.row, m.clone()) }
+    let own = c.media.iter().enumerate().filter(|(i, _)| !g.documents.contains(i))
+        .map(|(i, m)| (Some(i), if i == 0 { p.stem.clone() } else { format!("{} ({})", p.stem, i + 1) }, m.clone()));
     let mut media = vec![];
     let mut jobs = vec![];
-    for (i, m) in c.media.iter().enumerate() {
-        let stem = if i == 0 { p.stem.clone() } else { format!("{} ({})", p.stem, i + 1) };
+    for (i, stem, m) in own.chain(g.videos.into_iter().map(|(stem, m)| (None, stem, m))) {
         media.push((format!("{stem}.{}", m.extension()), format!("{stem} - transcriere.txt"), if let Media::Stream(..) = m { String::new() } else { m.url().to_string() }));
-        jobs.push(Clip { row: p.row, media: m.clone(), origin: s.source.map(|_| (p.item.clone(), i)), referer: c.page.clone(), base: p.dir.join(stem), title: p.item.title.clone(), place: p.place.clone() });
+        if i.is_some_and(|i| i < from) { continue }
+        jobs.push(Clip { row: p.row, media: m, origin: s.source.and(i).map(|i| (p.item.clone(), i)), referer: c.page.clone(), base: p.dir.join(stem), title: p.item.title.clone(), place: p.place.clone() });
     }
     let note = (p.item.kind == Kind::Quiz).then_some("Acesta este un test. Se dă doar pe platformă, așa că aplicația nu l-a pornit.");
     if note.is_some() { s.note(p.row, "doar descrierea testului") }
-    save::lesson(s.net, &p.dir.join(format!("{}.html", p.stem)), &save::Lesson { title: &p.item.title, place: &p.place, url: &c.page, note }, c, &media, &files)?;
+    save::lesson(s.net, &p.dir.join(format!("{}.html", p.stem)), &save::Lesson { title: &p.item.title, place: &p.place, url: &c.page, note }, &c, &media, &files)?;
+    if files.is_empty() && media.is_empty() && c.missing.is_empty() && !c.body.contains("<img") && c.body.split('<').all(|t| t.split_once('>').map_or(t, |x| x.1).trim().is_empty()) { s.note(p.row, "pagină goală pe platformă") }
     if !files.is_empty() { s.note(p.row, &if files.len() == 1 { "1 fișier".into() } else { format!("{} fișiere", files.len()) }) }
-    let jobs = jobs.split_off(from.min(jobs.len()));
     s.row(p.row).left.fetch_add(jobs.len(), Ordering::AcqRel);
     if !jobs.is_empty() { s.working(p.row, "Video la rând", 0.0) }
     for j in jobs { let _ = clips.send(j); }
@@ -436,7 +510,8 @@ fn prepare(s: &Shared, c: &Clip) -> Result<Option<Sound>> {
                 let part = tmp.join(format!("{}.mp4", short(&video)));
                 let r = s.tools.from_player(u, &c.referer, &part, s.cancel, &what).and_then(|_| Ok(fs::rename(&part, &video)?));
                 let _ = fs::remove_dir_all(&tmp);
-                r?;
+                // Linkul în raport arată ce player lipsește.
+                r.map_err(|e| if !url::Url::parse(u).is_ok_and(|x| is_player(&x)) { anyhow!("{e}: {u}") } else { e })?;
             }
         }
     }

@@ -54,15 +54,15 @@ pub struct Site {
     logout: Mutex<Option<String>>,
 }
 
-fn sel(s: &str) -> Selector { Selector::parse(s).expect("selector") }
+pub fn sel(s: &str) -> Selector { Selector::parse(s).expect("selector") }
 
-fn text(e: ElementRef) -> String {
+pub fn text(e: ElementRef) -> String {
     e.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn first<'a>(e: ElementRef<'a>, s: &str) -> Option<ElementRef<'a>> { e.select(&sel(s)).next() }
 
-fn absolute(base: &Url, href: &str) -> Option<Url> {
+pub fn absolute(base: &Url, href: &str) -> Option<Url> {
     base.join(href.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
 }
 
@@ -166,7 +166,11 @@ impl Source for Site {
 
     fn lesson(&self, item: &Item, cancel: &AtomicBool) -> Result<Option<Content>> {
         let page = self.open(&item.url, cancel)?;
-        Ok(parse_content(&page, item.kind).map(|c| Content { page: page.url, ..c }))
+        match parse_content(&page, item.kind) {
+            Some(c) => Ok(Some(Content { page: page.url, ..c })),
+            None if item.kind == Kind::Lesson => bail!("{LOCKED}{}", reason(&page)),
+            None => Ok(None),
+        }
     }
 
     fn outline(&self, course: &Course, cancel: &AtomicBool) -> Result<Outline> {
@@ -237,15 +241,15 @@ fn parse_outline(page: &Page) -> Option<Outline> {
             let u = absolute(&base, a.attr("href")?)?;
             let sub = u.query_pairs().find(|(k, _)| k == "subpage")?.1.into_owned();
             let name = match sub.as_str() { "course-info" => "Despre curs", "announcements" => "Anunțuri", "resources" => "Resurse", _ => return None };
-            Some((name.to_string(), String::from(u)))
+            Some((name.to_string(), String::from(course_page(&base, u))))
         }).fold(vec![], |mut v: Vec<(String, String)>, x| { if !v.contains(&x) { v.push(x) } v });
         return Some(Outline { modules, extra });
     }
     None
 }
 
-const DOCS: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "csv", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "epub", "zip", "rar", "7z", "psd", "ai", "ics"];
-const VIDEO: &[&str] = &["mp4", "m4v", "webm", "mov", "mkv", "mp3", "m4a", "wav", "ogg", "ogv", "aac"];
+pub const DOCS: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "csv", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "epub", "zip", "rar", "7z", "psd", "ai", "ics"];
+pub const VIDEO: &[&str] = &["mp4", "m4v", "webm", "mov", "mkv", "mp3", "m4a", "wav", "ogg", "ogv", "aac"];
 const PLAYERS: &[&str] = &["youtube.com", "youtu.be", "youtube-nocookie.com", "vimeo.com", "mediadelivery.net", "b-cdn.net", "wistia.com", "wistia.net", "loom.com",
     "dailymotion.com", "streamable.com", "jwplayer.com", "jwplatform.com", "cloudflarestream.com", "videodelivery.net", "vidyard.com", "kinescope.io", "gumlet.io",
     "facebook.com", "drive.google.com", "spotlightr.com", "bitchute.com", "rumble.com", "vdocipher.com", "sproutvideo.com", "voomly.com", "adilo.com"];
@@ -258,13 +262,47 @@ fn media(url: Url) -> Media {
     if VIDEO.contains(&ext.as_str()) { Media::Direct(url.into()) } else { Media::Player(url.into()) }
 }
 
-fn is_player(u: &Url) -> bool {
+pub fn is_player(u: &Url) -> bool {
     let h = u.host_str().unwrap_or("");
     PLAYERS.iter().any(|p| h == *p || h.ends_with(&format!(".{p}")))
 }
 
 fn push<T: PartialEq>(v: &mut Vec<T>, x: T) { if !v.contains(&x) { v.push(x) } }
 
+/// Tutor leagă paginile cursului de pagina „toate cursurile” din setările platformei, care poate fi greșită (404).
+/// Adresa lecției arată unde e cursul de fapt.
+fn course_page(base: &Url, mut u: Url) -> Url {
+    let Some(slug) = u.path_segments().and_then(|s| s.rev().find(|p| !p.is_empty()).map(str::to_string)) else { return u };
+    let path = format!("{}/", base.path().trim_end_matches('/'));
+    if let Some(i) = path.find(&format!("/{slug}/")) { u.set_path(&path[..i + slug.len() + 2]) }
+    u
+}
+
+/// Ce scrie platforma pe o lecție blocată: de obicei data sau lecția care trebuie terminată întâi.
+fn reason(page: &Page) -> String {
+    let doc = Html::parse_document(&page.html);
+    let said = first(doc.root_element(), ROOT).map(|root| {
+        let mut parts: Vec<String> = vec![];
+        for e in root.select(&sel("p, h1, h2, h3, h4, h5, li, .tutor-alert")) {
+            if e.ancestors().take_while(|a| a.id() != root.id()).filter_map(ElementRef::wrap).any(|a| a.value().classes().any(|k| k.contains("footer") || k.contains("header") || k.starts_with("tutor-comment"))) { continue }
+            let t = text(e);
+            if t.chars().count() > 3 && !parts.iter().any(|p| p.contains(&t)) { parts.push(t) }
+        }
+        parts.join(" ")
+    }).unwrap_or_default();
+    if said.is_empty() { String::new() } else { format!(". Platforma spune: „{}”", said.chars().take(250).collect::<String>()) }
+}
+
+/// Conținutul curat al unei bucăți de pagină.
+pub fn fragment(page: &Page, selector: &str) -> String {
+    let (doc, mut out) = (Html::parse_document(&page.html), String::new());
+    if let (Some(e), Ok(base)) = (first(doc.root_element(), selector), Url::parse(&page.url)) { write_children(e, &base, &mut out) }
+    out.trim().to_string()
+}
+
+pub const LOCKED: &str = "Lecția nu e deschisă pentru contul tău. Când se deschide, pornește din nou descărcarea";
+/// Numele linkului spre ceva inclus în pagină (iframe).
+pub const EMBED: &str = "Conținut inclus în lecție";
 const ROOT: &str = ".tutor-learning-area-content, .tutor-lesson-content, #tutor-single-entry-content, .tutor-course-single-content-wrapper";
 const BODY: &str = ".tutor-lesson-wrapper, .tutor-lesson-content-area, .tutor-course-spotlight-tab .tutor-tab-item";
 
@@ -276,7 +314,9 @@ pub fn parse_content(page: &Page, kind: Kind) -> Option<Content> {
     let mut c = Content::default();
     let lesson = root.select(&sel(BODY)).next();
     let has_player = first(root, ".tutor-video-player, .tutor-lesson-video-wrapper, video, iframe").is_some();
-    if kind == Kind::Lesson && lesson.is_none() && !has_player { return None }
+    // O lecție deschisă, dar fără text, are totuși cadrul cu file; la cele blocate îl înlocuiește mesajul platformei.
+    let frame = first(root, ".tutor-lesson-content-tab");
+    if kind == Kind::Lesson && lesson.is_none() && !has_player && frame.is_none() { return None }
 
     for e in root.select(&sel("video[src], video source[src], audio[src], audio source[src], iframe, [data-settings], [data-plyr-embed-id], [data-vimeo-url], [data-vimeo-id]")) {
         match e.value().name() {
@@ -284,7 +324,7 @@ pub fn parse_content(page: &Page, kind: Kind) -> Option<Content> {
                 let src = ["data-src", "data-lazy-src", "data-litespeed-src", "src"].iter().find_map(|a| e.attr(a).filter(|s| !s.is_empty() && !s.starts_with("about:") && !s.starts_with("data:")));
                 let Some(u) = src.and_then(|s| absolute(&base, s)) else { continue };
                 let in_player = e.ancestors().filter_map(ElementRef::wrap).any(|a| a.value().classes().any(|k| k == "tutor-video-player" || k == "tutor-lesson-video-wrapper"));
-                if in_player || is_player(&u) { push(&mut c.media, media(u)) } else { push(&mut c.links, ("Conținut inclus în lecție".into(), u.into())) }
+                if in_player || is_player(&u) { push(&mut c.media, media(u)) } else { push(&mut c.links, (EMBED.into(), u.into())) }
             }
             "video" | "source" | "audio" => if let Some(u) = e.attr("src").and_then(|s| absolute(&base, s)) { push(&mut c.media, media(u)) },
             _ => {
@@ -302,8 +342,13 @@ pub fn parse_content(page: &Page, kind: Kind) -> Option<Content> {
         }
     }
     for card in root.select(&sel(".tutor-attachment-card, .tutor-lesson-attachments .tutor-card, .tutor-course-attachments .tutor-card")) {
-        let Some(u) = card.select(&sel("a[href]")).filter_map(|a| absolute(&base, a.attr("href")?)).next() else { continue };
         let t = first(card, ".tutor-attachment-card-title, .tutor-card-title, .tutor-fs-6").map(text).unwrap_or_default();
+        let Some(href) = card.select(&sel("a[href]")).find_map(|a| a.attr("href")) else { continue };
+        if href.trim().is_empty() {
+            c.missing.push(format!("Fișierul „{}”: platforma îi arată numele, dar nu mai are fișierul. Cere-l de la cine ține cursul", t.trim_end_matches("()").trim()));
+            continue;
+        }
+        let Some(u) = absolute(&base, href) else { continue };
         if !c.files.iter().any(|f| f.1 == u.as_str()) { c.files.push((t, u.into())) }
     }
     let body = lesson.unwrap_or(root);
@@ -316,6 +361,8 @@ pub fn parse_content(page: &Page, kind: Kind) -> Option<Content> {
         else if VIDEO.contains(&ext.as_str()) { push(&mut c.media, media(u)) }
         else if !c.links.iter().any(|l| l.1 == u.as_str()) { c.links.push((text(a), u.into())) }
     }
+    // Imaginea lecției stă în afara textului.
+    for i in root.select(&sel(".tutor-lesson-image-wrapper")) { write_children(i, &base, &mut c.body) }
     write_children(body, &base, &mut c.body);
     c.body = c.body.trim().to_string();
     Some(c)
@@ -385,6 +432,26 @@ mod tests {
         assert_eq!(start_url("scoala.ro").unwrap().as_str(), "https://scoala.ro/dashboard/courses/");
         assert_eq!(start_url(" https://scoala.ro/dashboard/courses/?x=1#y ").unwrap().as_str(), "https://scoala.ro/dashboard/courses/");
         assert!(start_url("ceva").is_err() && start_url("").is_err() && start_url("file:///c:/x").is_err());
+    }
+
+    #[test]
+    fn course_pages_follow_the_lesson() {
+        let fix = |base: &str, u: &str| String::from(course_page(&Url::parse(base).unwrap(), Url::parse(u).unwrap()));
+        assert_eq!(fix("https://s.ro/courses/curs-a/lessons/x/", "https://s.ro/cont/profil/curs-a?subpage=resources"), "https://s.ro/courses/curs-a/?subpage=resources");
+        assert_eq!(fix("https://s.ro/courses/curs-a", "https://s.ro/courses/curs-a/?subpage=x"), "https://s.ro/courses/curs-a/?subpage=x");
+        assert_eq!(fix("https://s.ro/lessons/x/", "https://s.ro/toate/curs-a?subpage=x"), "https://s.ro/toate/curs-a?subpage=x");
+    }
+
+    #[test]
+    fn locked_and_empty_lessons() {
+        let frame = |inner: &str| page(&format!(r#"<div class="tutor-has-site-header"><div class="tutor-learning-area-content"><div class="tutor-lesson-content">{inner}</div><div class="tutor-learning-area-footer"><p>Înapoi</p></div></div></div>"#));
+        let locked = frame("<div class='drip'><h4>Blocată</h4><p>Termină întâi testul</p></div>");
+        assert!(parse_content(&locked, Kind::Lesson).is_none());
+        assert_eq!(reason(&locked), ". Platforma spune: „Blocată Termină întâi testul”");
+        let files = r#"<div class="tutor-lesson-content-tab"><div class="tutor-attachment-card"><div class="tutor-attachment-card-title">Fișa (pdf)</div><a href="/f.pdf"></a></div><div class="tutor-attachment-card"><div class="tutor-attachment-card-title">Ochi ()</div><a href=""></a></div></div>"#;
+        let c = parse_content(&frame(files), Kind::Lesson).unwrap();
+        assert_eq!(c.files, vec![("Fișa (pdf)".into(), "https://scoala.ro/f.pdf".into())]);
+        assert!(c.missing.len() == 1 && c.missing[0].contains("„Ochi”"), "{:?}", c.missing);
     }
 
     #[test]

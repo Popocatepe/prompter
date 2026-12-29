@@ -205,6 +205,28 @@ impl Net {
         Ok((r.body_mut().with_config().limit(max).read_to_vec()?, kind))
     }
 
+    /// Primii octeți ai unui link și ce spune serverul despre el, fără să descarce tot.
+    pub fn head(&self, url: &str, tries: u32, cancel: &AtomicBool) -> Result<Head> {
+        let limit = Some(Duration::from_secs(30));
+        for attempt in 1.. {
+            check(cancel)?;
+            let sent = self.agent.get(url).header("Accept-Encoding", "identity").header("Range", "bytes=0-8191")
+                .config().timeout_connect(Some(Duration::from_secs(10))).timeout_recv_response(limit).timeout_recv_body(limit).build().call();
+            let read = sent.map_err(anyhow::Error::from).and_then(|mut r| {
+                let text = |n: &str| r.headers().get(n).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
+                let mut h = Head { status: r.status().as_u16(), url: r.get_uri().to_string(), kind: text("content-type").to_lowercase(), name: disposition(&text("content-disposition")), first: vec![] };
+                r.body_mut().as_reader().take(8192).read_to_end(&mut h.first)?;
+                Ok(h)
+            });
+            match read {
+                Ok(h) if !transient(h.status) || attempt == tries => return Ok(h),
+                Err(e) if attempt == tries => return Err(e.context("Eroare de rețea")),
+                _ => pause(cancel, 1500 << attempt)?,
+            }
+        }
+        unreachable!()
+    }
+
     /// Descarcă în `<dest>.part` și redenumește la final. O întrerupere continuă de unde a rămas.
     pub fn download(&self, url: &str, referer: Option<&str>, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Result<()> {
         let part = crate::names::with_suffix(dest, ".part");
@@ -290,6 +312,20 @@ impl Net {
     }
 }
 
+pub struct Head { pub status: u16, pub url: String, pub kind: String, pub name: String, pub first: Vec<u8> }
+
+/// Numele din `Content-Disposition`; varianta `filename*` păstrează diacriticele.
+fn disposition(v: &str) -> String {
+    if let Some(i) = v.find("filename*=") {
+        let raw = v[i + 10..].split(';').next().unwrap_or("").trim().trim_matches('"');
+        let raw = raw.splitn(3, '\'').nth(2).unwrap_or(raw);
+        if let Some(n) = url::form_urlencoded::parse(format!("x={}", raw.replace('+', "%2B").replace('&', "%26")).as_bytes()).next() { return n.1.into_owned() }
+    }
+    let Some(i) = v.find("filename=") else { return String::new() };
+    let raw = v[i + 9..].trim();
+    match raw.strip_prefix('"') { Some(q) => q.split('"').next().unwrap_or(""), None => raw.split(';').next().unwrap_or("") }.trim().to_string()
+}
+
 enum Piece { Done, NoRange }
 
 #[derive(Debug)]
@@ -308,3 +344,15 @@ impl std::error::Error for Refused {}
 
 /// Linkul semnat nu mai e valabil și trebuie cerut din nou.
 pub fn expired(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<Refused>(), Some(Refused(401 | 403 | 410))) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names_from_the_server() {
+        assert_eq!(disposition("attachment; filename=\"BabyAlbum.pptx\"; filename*=UTF-8''Baby%20album%20%C8%99i.pptx"), "Baby album și.pptx");
+        assert_eq!(disposition("attachment; filename=\"6.1 Condiții; 2026.pdf\""), "6.1 Condiții; 2026.pdf");
+        assert_eq!(disposition("inline; filename=a.pdf; size=1"), "a.pdf");
+        assert_eq!(disposition("inline"), "");
+    }
+}

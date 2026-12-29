@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod browser;
 mod cloud;
+mod documents;
 mod hls;
 mod job;
 mod names;
