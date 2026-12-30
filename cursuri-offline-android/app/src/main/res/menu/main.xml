@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item android:id="@+id/downloads" android:icon="@drawable/ic_download" android:title="@string/downloads" app:showAsAction="always" />
+    <item android:id="@+id/course" android:title="@string/whole_course" />
+    <item android:id="@+id/reload" android:title="@string/reload" />
+    <item android:id="@+id/home" android:title="@string/home" />
+    <item android:id="@+id/auto" android:checkable="true" android:title="@string/auto" />
+    <item android:id="@+id/quality" android:title="@string/quality" />
+    <item android:id="@+id/connection" android:title="@string/connection" />
+    <item android:id="@+id/logout" android:title="@string/logout" />
+</menu>
