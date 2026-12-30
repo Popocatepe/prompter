@@ -3,6 +3,7 @@ use crate::browser::{Browser, Next, Opened, stream};
 use crate::names::{self, clean, from_url, numbered, with_suffix};
 use crate::net::{Net, check, expired, pause};
 use crate::documents::{Found, Links, is_google};
+use crate::slides::Deck;
 use crate::site::{Content, Course, EMBED, Item, Kind, LOCKED, Media, Module, Outline, is_player};
 use crate::tools::{Quality, Tools, audio_codec, extract_audio};
 use crate::cloud::Cloud;
@@ -349,7 +350,7 @@ fn module(dir: &Path, course: &str, ci: usize, mi: usize, count: usize, m: &Modu
 const PARTIAL: &str = "Folderul Google Drive e foarte mare: am luat doar o parte. Restul se descarcă din browser, din linkul lecției";
 
 /// Un fișier de adus lângă lecție: `stem.ext`.
-struct Attached { title: String, url: String, stem: String, ext: String }
+struct Attached { title: String, url: String, stem: String, ext: String, deck: Option<Box<Deck>> }
 
 #[derive(Default)]
 struct Gathered {
@@ -358,6 +359,15 @@ struct Gathered {
     documents: HashSet<usize>,
     /// Video-uri găsite în linkuri: (numele fișierului, video).
     videos: Vec<(String, Media)>,
+}
+
+impl Gathered {
+    /// Prezentarea devine PDF, iar textul ei intră în pagina lecției.
+    fn deck(&mut self, body: &mut String, deck: Box<Deck>, title: String, url: String, stem: String, problem: &mut dyn FnMut(String)) {
+        if deck.absent > 0 { problem(format!("Prezentarea „{title}”: lipsesc {} slide-uri din pagina publicată", deck.absent)) }
+        body.push_str(&deck.html());
+        self.files.push(Attached { title, url, stem, ext: "pdf".into(), deck: Some(deck) });
+    }
 }
 
 /// Strânge fișierele platformei și documentele din playere și din linkuri. Ce nu e fișier rămâne link.
@@ -372,7 +382,7 @@ fn gather(net: &Net, links: &Links, style: Names, number: &str, stem: &str, less
             let base = clean(if shown.is_empty() { &from_link } else { shown }, 60);
             (format!("{number} - Fișier - {}", base.strip_suffix(&format!(".{ext}")).unwrap_or(&base)), ext)
         };
-        g.files.push(Attached { title: title.clone(), url: url.clone(), stem, ext });
+        g.files.push(Attached { title: title.clone(), url: url.clone(), stem, ext, deck: None });
     }
     let named = |name: &str| if style == Names::Whop { format!("{number} - {}", names::whop(name, "fisier", 60)) } else { format!("{number} - Fișier - {}", clean(name, 60)) };
     let mut queue: std::collections::VecDeque<(String, String)> = Default::default();
@@ -386,9 +396,14 @@ fn gather(net: &Net, links: &Links, style: Names, number: &str, stem: &str, less
             Ok(f) => f,
             Err(e) => { check(cancel)?; if !google { continue } Found::Refused(format!("{e:#}")) }
         };
+        let at_player = |i: usize| if i == 0 { stem.to_string() } else { format!("{stem} ({})", i + 1) };
         match found {
             Found::Video { .. } | Found::Page => continue,
-            Found::File { url, ext, .. } => g.files.push(Attached { title: lesson.into(), url, stem: if i == 0 { stem.into() } else { format!("{stem} ({})", i + 1) }, ext }),
+            Found::File { url, ext, .. } => g.files.push(Attached { title: lesson.into(), url, stem: at_player(i), ext, deck: None }),
+            Found::Slides(deck, url) => {
+                c.links.extend(deck.links());
+                g.deck(&mut c.body, deck, lesson.into(), url, at_player(i), problem);
+            }
             Found::Folder(list, all) => { if !all { problem(PARTIAL.into()) } queue.extend(list) }
             Found::Text(html) => c.body.push_str(&html),
             Found::Refused(why) => problem(why),
@@ -415,7 +430,12 @@ fn gather(net: &Net, links: &Links, style: Names, number: &str, stem: &str, less
                 if g.files.iter().any(|f| f.url == url) { continue }
                 // Un link „aici” nu spune nimic; atunci rămâne numele din adresă.
                 let name = if !name.is_empty() { name } else if title.chars().count() > 5 && !title.contains("://") && title != EMBED { title } else { from_url(&link).0 };
-                g.files.push(Attached { stem: named(&name), title: name, url, ext });
+                g.files.push(Attached { stem: named(&name), title: name, url, ext, deck: None });
+            }
+            Ok(Found::Slides(deck, url)) => {
+                if g.files.iter().any(|f| f.url == url) { continue }
+                let name = if !deck.title.is_empty() { deck.title.clone() } else if title.is_empty() || title == EMBED { lesson.to_string() } else { title };
+                g.deck(&mut c.body, deck, name.clone(), url, named(&name), problem);
             }
         }
     }
@@ -428,8 +448,11 @@ fn attachments(net: &Net, dir: &Path, files: Vec<Attached>, cancel: &AtomicBool,
     for (f, stem) in files.into_iter().zip(names) {
         let name = if f.ext.is_empty() { stem } else { format!("{stem}.{}", f.ext) };
         let dest = dir.join(&name);
-        if !dest.exists() && let Err(e) = net.download(&f.url, None, &dest, cancel, &|_, _| {}) {
+        let made = if dest.exists() { Ok(0) } else if let Some(d) = &f.deck { d.save(net, &dest, cancel) } else { net.download(&f.url, None, &dest, cancel, &|_, _| {}).map(|_| 0) };
+        if let Ok(lost @ 1..) = made { problem(format!("Prezentarea „{}”: {lost} imagini nu s-au putut lua. Șterge PDF-ul și pornește din nou ca să reîncerci", f.title)) }
+        if let Err(e) = made {
             check(cancel)?;
+            if f.title.trim_end().ends_with("()") && crate::net::not_a_file(&e) { problem(crate::site::no_file(&f.title)); continue }
             problem(format!("Fișierul „{}”: {e:#}", if f.title.is_empty() { &name } else { &f.title }));
             continue;
         }

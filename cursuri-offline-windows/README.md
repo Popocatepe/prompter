@@ -22,6 +22,7 @@ Cursuri offline/
 
 - Documentele din playere și din linkurile lecției ajung în același folder: Google Drive (și foldere), Docs, Sheets și Slides (ca `docx`, `xlsx`, `pptx`), Dropbox,
   vizualizatoare Office sau orice link care duce la un fișier. Doar cele publice: nu folosește contul tău Google și nu ocolește documentele cu descărcarea oprită.
+- Prezentările Google publicate doar ca pagină web devin PDF, câte o pagină pe slide. Textul lor intră și în pagina lecției, ca să poată fi căutat.
 - Ia și lecțiile neparcurse, fără să le bifeze. Cele încă blocate apar în `00 - Probleme.txt`, cu motivul dat de platformă, și se adaugă la o rulare de după deschidere.
 - Descarcă trei video-uri în paralel și transcrie pe măsură ce vin.
 - Dacă îl oprești sau pică netul, la următoarea pornire continuă de unde a rămas.

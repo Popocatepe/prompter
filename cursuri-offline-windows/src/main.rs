@@ -2,6 +2,7 @@
 mod browser;
 mod cloud;
 mod documents;
+mod slides;
 mod hls;
 mod job;
 mod names;

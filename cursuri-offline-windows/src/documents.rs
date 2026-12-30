@@ -3,6 +3,7 @@
 use crate::names::from_url;
 use crate::net::{Head, Net, check};
 use crate::site::{self, DOCS, Media, VIDEO, absolute, is_player};
+use crate::slides::{self, Deck};
 use anyhow::Result;
 use scraper::Html;
 use std::collections::HashSet;
@@ -22,13 +23,15 @@ pub enum Found {
     Folder(Vec<(String, String)>, bool),
     /// Un document Google publicat ca pagină web: textul lui.
     Text(String),
+    /// O prezentare Google publicată ca pagină web și adresa ei.
+    Slides(Box<Deck>, String),
     /// Pagină obișnuită: rămâne link.
     Page,
     Refused(String),
 }
 
 #[derive(Debug, PartialEq)]
-enum Target { Get(String), Google(String), Folder(String), Published(String), Refused(&'static str), Skip }
+enum Target { Get(String), Google(String), Folder(String), Published(String), Slides(String), Skip }
 
 /// Ține minte linkurile care duc la pagini obișnuite: se repetă des de la o lecție la alta.
 #[derive(Default)]
@@ -63,7 +66,7 @@ fn target(u: &Url, own: &str) -> Target {
                 (Some("e"), Some(id)) => match kind {
                     "spreadsheets" => Target::Google(format!("{base}/e/{id}/pub?output=xlsx")),
                     "document" => Target::Published(format!("{base}/e/{id}/pub")),
-                    _ => Target::Refused("Prezentarea e doar publicată ca pagină web, nu are fișier de descărcat"),
+                    _ => Target::Slides(format!("{base}/e/{id}/pub")),
                 },
                 (Some(id), _) => Target::Google(format!("{base}/{id}/{export}{key}").replace("?&", "?")),
                 _ => Target::Skip,
@@ -153,7 +156,14 @@ impl Links {
         for _ in 0..2 { if let Some(i) = inner(&u) { u = i } }
         let (mut url, google) = match target(&u, own) {
             Target::Skip => return Ok(Found::Page),
-            Target::Refused(why) => return Ok(Found::Refused(why.into())),
+            Target::Slides(url) => {
+                let (status, _, page) = net.request(&url, &[], None, cancel)?;
+                return Ok(match slides::read(&page) {
+                    _ if status >= 400 && !matches!(status, 404 | 410) => Found::Refused(format!("Google a răspuns cu codul {status}")),
+                    Ok(d) => Found::Slides(Box::new(d), url),
+                    Err(e) => Found::Refused(format!("{e:#}")),
+                });
+            }
             Target::Folder(id) => return folder(net, id, cancel),
             Target::Published(url) => {
                 let text = site::fragment(&net.get(&url, cancel)?, "#contents");
@@ -239,6 +249,7 @@ mod tests {
         assert_eq!(at("https://docs.google.com/presentation/d/1a/embed?start=false"), Target::Google("https://docs.google.com/presentation/d/1a/export/pptx?".into()));
         assert_eq!(at("https://docs.google.com/spreadsheets/d/e/2PACX-1/pubhtml?widget=true"), Target::Google("https://docs.google.com/spreadsheets/d/e/2PACX-1/pub?output=xlsx".into()));
         assert_eq!(at("https://docs.google.com/document/d/e/2PACX-1/pub?embedded=true"), Target::Published("https://docs.google.com/document/d/e/2PACX-1/pub".into()));
+        assert_eq!(at("https://docs.google.com/presentation/d/e/2PACX-1/embed?start=false&loop=false"), Target::Slides("https://docs.google.com/presentation/d/e/2PACX-1/pub".into()));
         assert_eq!(at("https://drive.google.com/drive/u/0/folders/1a?usp=x"), Target::Folder("1a".into()));
         assert_eq!(at("https://drive.google.com/embeddedfolderview?id=1a#list"), Target::Folder("1a".into()));
         assert_eq!(at("https://docs.google.com/forms/d/e/1F/viewform"), Target::Skip);

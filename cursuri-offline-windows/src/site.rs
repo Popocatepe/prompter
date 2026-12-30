@@ -345,7 +345,7 @@ pub fn parse_content(page: &Page, kind: Kind) -> Option<Content> {
         let t = first(card, ".tutor-attachment-card-title, .tutor-card-title, .tutor-fs-6").map(text).unwrap_or_default();
         let Some(href) = card.select(&sel("a[href]")).find_map(|a| a.attr("href")) else { continue };
         if href.trim().is_empty() {
-            c.missing.push(format!("Fișierul „{}”: platforma îi arată numele, dar nu mai are fișierul. Cere-l de la cine ține cursul", t.trim_end_matches("()").trim()));
+            c.missing.push(no_file(&t));
             continue;
         }
         let Some(u) = absolute(&base, href) else { continue };
@@ -372,6 +372,11 @@ fn elementor_videos(v: &serde_json::Value) -> Vec<String> {
     let get = |k: &str| match &v[k] { serde_json::Value::String(s) => Some(s.clone()), o => o["url"].as_str().map(str::to_string) }.filter(|s| !s.is_empty());
     let keys: &[&str] = match v["video_type"].as_str() { Some("youtube") => &["youtube_url"], Some("vimeo") => &["vimeo_url"], Some("dailymotion") => &["dailymotion_url"], Some("hosted") => &["hosted_url", "external_url"], _ => &["youtube_url", "vimeo_url", "hosted_url"] };
     keys.iter().filter_map(|k| get(k)).collect()
+}
+
+/// Un nume cu „()” la final e un atașament șters: platforma nu-i mai știe tipul.
+pub fn no_file(name: &str) -> String {
+    format!("Fișierul „{}”: platforma îi arată numele, dar nu mai are fișierul. Cere-l de la cine ține cursul", name.trim().trim_end_matches("()").trim())
 }
 
 pub fn escape(s: &str) -> String {

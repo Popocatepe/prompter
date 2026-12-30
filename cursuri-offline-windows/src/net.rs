@@ -343,6 +343,9 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Linkul semnat nu mai e valabil și trebuie cerut din nou.
+/// Serverul a trimis o pagină web în locul fișierului.
+pub fn not_a_file(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<Refused>(), Some(Refused(0))) }
+
 pub fn expired(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<Refused>(), Some(Refused(401 | 403 | 410))) }
 
 #[cfg(test)]
